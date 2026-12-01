@@ -4,6 +4,7 @@ import CustomSelect from '../../../components/CustomSelect';
 import Stepper from '../../../components/custom/UbtStepper';
 import customService from '../../../services/customService';
 import { NAVIGATION_ROUTES } from '../../../config/constants';
+import { quoteCsvCell } from '../../../utils/csv';
 import '../../../styles/customAccountManager.css';
 import '../../../styles/customSolutionNav.css';
 import '../../../styles/customStats.css';
@@ -259,7 +260,7 @@ const CustomAutomationStatsPage = () => {
     historyItems.forEach((item) => {
       rows.push([item.account, item.channel, String(item.text || '').replace(/\n/g, ' '), item.status, item.created_at || '']);
     });
-    const blob = new Blob([rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(';')).join('\n')], {
+    const blob = new Blob([rows.map((row) => row.map(quoteCsvCell).join(';')).join('\n')], {
       type: 'text/csv;charset=utf-8;',
     });
     const url = URL.createObjectURL(blob);

@@ -170,6 +170,8 @@ from .schemas import (
 from .dependencies import get_current_custom_admin, get_current_custom_automation, optional_is_custom_admin
 from ..services.account_pool_service import (
     POOL_INTERCEPT,
+    SessionUploadTooLarge,
+    UnsupportedSessionArchive,
     bulk_upload_sessions,
     delete_pool_account,
     normalize_pool_purpose,
@@ -3135,13 +3137,18 @@ async def bulk_upload_accounts(
             except (ProxyChoiceError, ValueError) as exc:
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
             preferred_proxy_id = chosen.id if chosen else None
-        result = await bulk_upload_sessions(
-            session,
-            automation_id,
-            archive,
-            preferred_proxy_id=preferred_proxy_id,
-            pool_purpose=pool,
-        )
+        try:
+            result = await bulk_upload_sessions(
+                session,
+                automation_id,
+                archive,
+                preferred_proxy_id=preferred_proxy_id,
+                pool_purpose=pool,
+            )
+        except SessionUploadTooLarge as exc:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)) from exc
+        except UnsupportedSessionArchive as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     _queue_account_health_check(background_tasks, automation_id)
     return AccountUploadResponse(**result)
 

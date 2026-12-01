@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import ipaddress
 import re
+import socket
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from pathlib import Path
@@ -277,6 +278,32 @@ def parse_proxy_list(raw_text: str | None) -> tuple[list[dict[str, Any]], list[s
     return items, errors
 
 
+async def _open_proxy_probe_connection(
+    host: str, port: int
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    loop = asyncio.get_running_loop()
+    records = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addresses: dict[str, None] = {}
+    for _, _, _, _, sockaddr in records:
+        address = ipaddress.ip_address(sockaddr[0])
+        if isinstance(address, ipaddress.IPv6Address):
+            if address.scope_id or sockaddr[3] or address.is_site_local:
+                raise OSError("Proxy probe requires a public IP address")
+            address = address.ipv4_mapped or address
+        if not address.is_global or address.is_multicast or address.is_reserved:
+            raise OSError("Proxy probe requires a public IP address")
+        addresses[str(address)] = None
+
+    last_error: OSError = OSError("Proxy host has no usable IP address")
+    for address in addresses:
+        try:
+            # Connect to the address checked above without resolving the hostname again.
+            return await asyncio.open_connection(address, port, flags=socket.AI_NUMERICHOST)
+        except OSError as exc:
+            last_error = exc
+    raise last_error
+
+
 async def probe_socks5_handshake(
     host: str,
     port: int,
@@ -287,7 +314,7 @@ async def probe_socks5_handshake(
 ) -> bool:
     """True if the port speaks SOCKS5 (optionally with user/pass)."""
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout)
+        reader, writer = await asyncio.wait_for(_open_proxy_probe_connection(host, int(port)), timeout)
     except Exception:
         return False
     try:
@@ -1463,7 +1490,7 @@ def mark_proxy_ok(proxy: CustomProxy) -> None:
 async def probe_proxy_tcp(host: str, port: int, timeout: float = 4.0) -> bool:
     """Cheap liveness check. Does not touch Telegram or .session files."""
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout)
+        _, writer = await asyncio.wait_for(_open_proxy_probe_connection(host, int(port)), timeout)
     except Exception:
         return False
     try:

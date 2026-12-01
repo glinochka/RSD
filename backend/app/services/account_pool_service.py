@@ -19,6 +19,16 @@ from ..config import settings
 
 POOL_FARM = "farm"
 POOL_INTERCEPT = "intercept"
+MAX_SESSION_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_SESSION_ARCHIVE_BYTES = 100 * 1024 * 1024
+
+
+class SessionUploadTooLarge(ValueError):
+    """The upload exceeds the request or expanded archive limit."""
+
+
+class UnsupportedSessionArchive(ValueError):
+    """A session member uses compression without bounded decompression."""
 
 
 def normalize_pool_purpose(raw: Any) -> str:
@@ -86,6 +96,24 @@ def _write_file(path: Path, data: bytes) -> None:
 def _is_valid_telegram_session(data: bytes) -> bool:
     """Check the SQLite magic header used by Telethon/Pyrogram .session files."""
     return len(data) >= 16 and data.startswith(_SQLITE_MAGIC)
+
+
+def _archive_session_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    entries: list[zipfile.ZipInfo] = []
+    expanded_bytes = 0
+    for entry in archive.infolist():
+        name = entry.filename
+        if entry.is_dir() or name.startswith(("__MACOSX", ".")) or not name.lower().endswith(".session"):
+            continue
+        if entry.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
+            raise UnsupportedSessionArchive("Для ZIP с сессиями используйте метод Store или Deflate.")
+        if entry.file_size > MAX_SESSION_UPLOAD_BYTES:
+            raise SessionUploadTooLarge("Размер одного файла сессии превышает 20 МБ.")
+        expanded_bytes += entry.file_size
+        if expanded_bytes > MAX_SESSION_ARCHIVE_BYTES:
+            raise SessionUploadTooLarge("Общий размер сессий после распаковки превышает 100 МБ.")
+        entries.append(entry)
+    return entries
 
 
 def _parse_csv_accounts(content: bytes) -> list[dict[str, Any]]:
@@ -407,11 +435,12 @@ async def bulk_upload_sessions(
     pool_purpose: str | None = POOL_FARM,
 ) -> dict[str, Any]:
     """Accept .zip, .csv or a single .session file and create SocialAccount/PoolAccount records."""
-    pool = await get_or_create_pool(session, automation_id, pool_purpose)
-
     filename = (upload_file.filename or "upload").lower()
     content_type = (upload_file.content_type or "").lower()
-    content = await upload_file.read()
+    content = await upload_file.read(MAX_SESSION_UPLOAD_BYTES + 1)
+    if len(content) > MAX_SESSION_UPLOAD_BYTES:
+        raise SessionUploadTooLarge("Размер загружаемого файла превышает 20 МБ.")
+    pool = await get_or_create_pool(session, automation_id, pool_purpose)
 
     created = 0
     skipped = 0
@@ -419,10 +448,10 @@ async def bulk_upload_sessions(
 
     if filename.endswith(".zip") or content_type.startswith("application/zip"):
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            for name in zf.namelist():
-                if name.startswith("__MACOSX") or name.startswith(".") or not name.lower().endswith(".session"):
-                    continue
-                data = zf.read(name)
+            for entry in _archive_session_entries(zf):
+                name = entry.filename
+                with zf.open(entry) as member:
+                    data = member.read(entry.file_size + 1)
                 if not _is_valid_telegram_session(data):
                     skipped += 1
                     errors.append(f"{name}: not a valid SQLite session file")

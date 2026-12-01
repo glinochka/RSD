@@ -10,6 +10,7 @@ import UbtJoinDelay from '../../../components/custom/UbtJoinDelay';
 import Stepper from '../../../components/custom/UbtStepper';
 import customService from '../../../services/customService';
 import { NAVIGATION_ROUTES } from '../../../config/constants';
+import { quoteCsvCell } from '../../../utils/csv';
 import { toggleNumericId, ubtModulePath } from './customNav';
 import { humanizeUbtLog } from './ubtLogText';
 import { DELAY_MAX_SECONDS } from './delayLimits';
@@ -232,7 +233,7 @@ const CustomAutomationParserPage = () => {
         item.title || '',
         item.source_title || '',
         item.source_mode || '',
-      ].map((cell) => `"${String(cell).replace(/"/g, '""')}"`);
+      ].map(quoteCsvCell);
       lines.push(cells.join(','));
     });
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
