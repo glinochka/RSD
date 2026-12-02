@@ -1,9 +1,13 @@
 """Clip planning, download, ffmpeg stitch and uniqualization for the content factory."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -117,34 +121,61 @@ def public_media_url(relative_or_path: str | Path) -> str:
     return f"/media/{relative}"
 
 
+_FACTORY_MEDIA = re.compile(r"/(?:media/content_factory|api/custom/content-factory/media)/([1-9]\d*)/([1-9]\d*)/([a-zA-Z\d_-]+\.[a-zA-Z\d]+)")
+
+
+def factory_media_signature(automation_id: int, video_id: int, name: str, expires: int) -> str:
+    message = f"content-factory:{automation_id}:{video_id}:{name}:{expires}".encode()
+    return hmac.new(settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
+
+
+def signed_factory_media_url(
+    url: str | None, scope: tuple[int, int], *, for_provider: bool = False,
+) -> str | None:
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    match = _FACTORY_MEDIA.fullmatch(parsed.path)
+    if not match:
+        return url if parsed.scheme in {"http", "https"} else None
+    automation_id, video_id, name = match.groups()
+    if (int(automation_id), int(video_id)) != scope:
+        return None
+    # Reuse browser URLs across polling requests and issue longer grants only at dispatch.
+    expires = (int(time.time()) // 900 + (25 if for_provider else 5)) * 900
+    signature = factory_media_signature(int(automation_id), int(video_id), name, expires)
+    base = (settings.BASE_URL or "").rstrip("/")
+    route = "/media/content_factory" if for_provider else "/api/custom/content-factory/media"
+    return f"{base}{route}/{automation_id}/{video_id}/{name}?expires={expires}&signature={signature}"
+
+
+def factory_media_file(automation_id: int, video_id: int, name: str) -> Path | None:
+    if not _FACTORY_MEDIA.fullmatch(f"/media/content_factory/{automation_id}/{video_id}/{name}"):
+        return None
+    root = (Path(settings.MEDIA_ROOT).resolve() / "content_factory" / str(automation_id) / str(video_id))
+    path = (root / name).resolve()
+    return path if path.is_relative_to(root) and path.is_file() else None
+
+
 def local_path_from_url(url: str | None) -> Path | None:
     raw = str(url or "").strip()
     if not raw:
         return None
-    candidate = Path(raw)
-    if candidate.exists() and candidate.is_file():
-        return candidate
     parsed = urlparse(raw)
-    path = parsed.path or raw
-    if "/media/" in path:
-        relative = path.split("/media/", 1)[1]
-        full = (media_root() / relative).resolve()
-        if str(full).startswith(str(media_root())) and full.exists():
-            return full
-    relative = path.lstrip("/")
-    full = (media_root() / relative).resolve()
-    if str(full).startswith(str(media_root())) and full.exists():
-        return full
-    return None
+    match = _FACTORY_MEDIA.fullmatch(parsed.path)
+    if not match:
+        return None
+    if parsed.netloc and parsed.netloc != urlparse(settings.BASE_URL or "").netloc:
+        return None
+    automation_id, video_id, name = match.groups()
+    return factory_media_file(int(automation_id), int(video_id), name)
 
 
 async def download_to_file(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    local = local_path_from_url(url)
-    if local:
-        if local.resolve() != dest.resolve():
-            shutil.copyfile(local, dest)
-        return dest
     async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
         response = await client.get(url)
         if not response.is_success:
@@ -709,4 +740,4 @@ async def resolve_video_bytes(video_url: str | None, *, proxy_url: str | None = 
             raise RuntimeError(f"Не удалось скачать ролик: HTTP {response.status_code}")
         if not response.content:
             raise RuntimeError("Пустой файл ролика")
-        return response.content
+    return response.content

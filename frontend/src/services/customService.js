@@ -2494,9 +2494,10 @@ const customService = {
     return handleResponse(response);
   },
 
-  async startContentFactoryYoutubeOauth(automationId, returnUrl) {
+  async startContentFactoryYoutubeOauth(automationId, returnUrl, accountId) {
+    const query = accountId ? `?${new URLSearchParams({ account_id: accountId })}` : '';
     const response = await fetch(
-      `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_YOUTUBE_OAUTH(automationId)}`,
+      `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_YOUTUBE_OAUTH(automationId)}${query}`,
       { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ return_url: returnUrl }) },
     );
     return handleResponse(response);
@@ -2523,9 +2524,18 @@ const customService = {
     return handleResponse(response);
   },
 
-  async publishContentFactoryOwn(automationId, formData) {
+  async getContentFactoryVideo(automationId, videoId) {
+    const response = await fetch(
+      `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_VIDEO(automationId, videoId)}`,
+      { method: 'GET', headers: getAuthHeaders() },
+    );
+    return handleResponse(response);
+  },
+
+  async publishContentFactoryOwn(automationId, formData, requestKey) {
     const headers = getAuthHeaders();
     delete headers['Content-Type'];
+    headers['Idempotency-Key'] = requestKey;
     const response = await fetch(
       `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_MANUAL(automationId)}`,
       { method: 'POST', headers, body: formData },
@@ -2533,17 +2543,18 @@ const customService = {
     return handleResponse(response);
   },
 
-  async generateContentFactoryVideo(automationId) {
+  async generateContentFactoryVideo(automationId, requestKey) {
     const response = await fetch(
       `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_GENERATE(automationId)}`,
-      { method: 'POST', headers: getAuthHeaders() },
+      { method: 'POST', headers: { ...getAuthHeaders(), 'Idempotency-Key': requestKey } },
     );
     return handleResponse(response);
   },
 
-  async retryContentFactoryVideo(automationId, videoId) {
+  async retryContentFactoryVideo(automationId, videoId, confirmUnpublished = false) {
+    const query = confirmUnpublished ? '?confirm_unpublished=true' : '';
     const response = await fetch(
-      `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_VIDEO_RETRY(automationId, videoId)}`,
+      `${getBaseUrl()}${API_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_VIDEO_RETRY(automationId, videoId)}${query}`,
       { method: 'POST', headers: getAuthHeaders() },
     );
     return handleResponse(response);

@@ -34,7 +34,7 @@ from .session_hygiene_service import run_session_hygiene_for_automation
 from .intercept_reauth_service import run_intercept_reauth_for_automation
 from .telegram_notify_bot_service import restore_all_telegram_webhooks, retry_pending_dmp_notifications
 from .warmup_module_service import warmup_scheduler_active
-from .content_factory_pipeline import factory_scheduler_active, run_content_factory_pass
+from .content_factory_pipeline import factory_scheduler_active, requested_factory_automations, run_content_factory_pass
 from .neuroblog_service import neuroblog_scheduler_active, run_neuroblog_pass
 
 logger = getLogger(__name__)
@@ -54,7 +54,7 @@ async def _run_job_loop(automation_id: int, job_name: str, job: JobFactory, inte
                 automation = await session.get(CustomAutomation, automation_id)
                 token = apply_work_mode(automation)
             limit = 600 if job_name == "account_sessions" else 180
-            result = await asyncio.wait_for(job(automation_id), timeout=limit)
+            result = await job(automation_id) if job_name == "content_factory" else await asyncio.wait_for(job(automation_id), timeout=limit)
             logger.debug("%s job for automation %s finished: %s", job_name, automation_id, result)
         except asyncio.CancelledError:
             raise
@@ -99,7 +99,7 @@ class CustomAutomationScheduler:
             "dmp_notify": 60,
             "sasha_push": 90,
             "amocrm_sync": settings.CUSTOM_AMOCRM_SYNC_INTERVAL_SECONDS,
-            "content_factory": 45,
+            "content_factory": 10,
             "neuroblog": 120,
         }
 
@@ -230,6 +230,12 @@ class CustomAutomationScheduler:
         async with async_session_maker() as session:
             try:
                 automations = await self._fetch_active_automations(session)
+                requested_factories = await requested_factory_automations(session)
+                extra_ids = requested_factories - {automation.id for automation in automations}
+                if extra_ids:
+                    automations.extend((await session.scalars(select(CustomAutomation).where(
+                        CustomAutomation.id.in_(extra_ids), CustomAutomation.status == "draft",
+                    ))).all())
             except Exception as exc:
                 logger.exception("Failed to fetch active automations: %s", exc)
                 return
@@ -243,7 +249,9 @@ class CustomAutomationScheduler:
                 await self._stop_automation(automation_id)
 
         for automation in automations:
-            wanted = self._enabled_jobs(automation)
+            wanted = self._enabled_jobs(automation) if automation.status == "active" else set()
+            if automation.id in requested_factories:
+                wanted.add("content_factory")
             current = self._tasks.setdefault(automation.id, {})
             for job_name in list(current.keys()):
                 if job_name not in wanted:

@@ -19,7 +19,9 @@ _proxy_url: contextvars.ContextVar[str] = contextvars.ContextVar("content_factor
 
 
 class PublisherError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, outcome_unknown: bool = False):
+        super().__init__(message)
+        self.outcome_unknown = outcome_unknown
 
 
 def open_platform_client(timeout: float) -> httpx.AsyncClient:
@@ -257,7 +259,7 @@ async def _publish_instagram(
                 },
             )
             if not create.is_success:
-                raise PublisherError(f"Instagram container: HTTP {create.status_code} {create.text[:240]}")
+                raise PublisherError(f"Instagram container: HTTP {create.status_code}")
             container_id = str((create.json() or {}).get("id") or "").strip()
             if not container_id:
                 raise PublisherError("Instagram не вернул id контейнера")
@@ -273,7 +275,7 @@ async def _publish_instagram(
             params={"fields": "status_code", "access_token": token},
         )
         if not status_resp.is_success:
-            raise PublisherError(f"Instagram status: HTTP {status_resp.status_code} {status_resp.text[:240]}")
+            raise PublisherError(f"Instagram status: HTTP {status_resp.status_code}")
         code = str((status_resp.json() or {}).get("status_code") or "").upper()
         if code == "ERROR":
             raise PublisherError("Instagram отклонил контейнер Reels")
@@ -297,7 +299,7 @@ async def _publish_instagram(
             data={"creation_id": container_id, "access_token": token},
         )
         if not publish.is_success:
-            raise PublisherError(f"Instagram publish: HTTP {publish.status_code} {publish.text[:240]}")
+            raise PublisherError(f"Instagram publish: HTTP {publish.status_code}", outcome_unknown=publish.status_code >= 500)
         media_id = str((publish.json() or {}).get("id") or container_id).strip()
     return {
         "status": "posted",
@@ -329,7 +331,7 @@ async def _publish_instagram_carousel(
                     data={"image_url": url, "is_carousel_item": "true", "access_token": token},
                 )
                 if not create.is_success:
-                    raise PublisherError(f"Instagram кадр: HTTP {create.status_code} {create.text[:200]}")
+                    raise PublisherError(f"Instagram кадр: HTTP {create.status_code}")
                 child = str((create.json() or {}).get("id") or "").strip()
                 if not child:
                     raise PublisherError("Instagram не вернул кадр карусели")
@@ -344,7 +346,7 @@ async def _publish_instagram_carousel(
                 },
             )
             if not parent.is_success:
-                raise PublisherError(f"Instagram карусель: HTTP {parent.status_code} {parent.text[:200]}")
+                raise PublisherError(f"Instagram карусель: HTTP {parent.status_code}")
             container_id = str((parent.json() or {}).get("id") or "").strip()
             if not container_id:
                 raise PublisherError("Instagram не вернул карусель")
@@ -374,6 +376,8 @@ async def _publish_instagram_carousel(
             data={"creation_id": container_id, "access_token": token},
         )
         if not publish.is_success:
+            if publish.status_code >= 500:
+                raise PublisherError(f"Instagram карусель: HTTP {publish.status_code}", outcome_unknown=True)
             return {
                 "status": "processing",
                 "external_id": container_id,
@@ -399,7 +403,7 @@ async def _tiktok_resume(token: str, publish_id: str) -> dict[str, Any]:
             json={"publish_id": publish_id},
         )
     if not response.is_success:
-        raise PublisherError(f"TikTok status: HTTP {response.status_code} {response.text[:240]}")
+        raise PublisherError(f"TikTok status: HTTP {response.status_code}")
     data = response.json() if response.content else {}
     inner = data.get("data") if isinstance(data, dict) else {}
     inner = inner if isinstance(inner, dict) else {}
@@ -479,12 +483,12 @@ async def _publish_tiktok_photos(
             json=payload,
         )
     if not response.is_success:
-        raise PublisherError(f"TikTok карусель: HTTP {response.status_code} {response.text[:240]}")
+        raise PublisherError(f"TikTok карусель: HTTP {response.status_code}", outcome_unknown=response.status_code >= 500)
     data = response.json() if response.content else {}
     inner = data.get("data") if isinstance(data, dict) else {}
     publish_id = str((inner or {}).get("publish_id") or "").strip()
     if not publish_id:
-        raise PublisherError("TikTok не вернул publish_id карусели")
+        raise PublisherError("TikTok не вернул publish_id карусели", outcome_unknown=True)
     return {
         "status": "processing",
         "external_id": publish_id,
@@ -525,7 +529,7 @@ async def _publish_pinterest_images(
             json=payload,
         )
     if not response.is_success:
-        raise PublisherError(f"Pinterest карусель: HTTP {response.status_code} {response.text[:240]}")
+        raise PublisherError(f"Pinterest карусель: HTTP {response.status_code}", outcome_unknown=response.status_code >= 500)
     data = response.json() if response.content else {}
     pin_id = str((data or {}).get("id") or "").strip()
     return {
@@ -571,13 +575,13 @@ async def _publish_tiktok(
             json=payload,
         )
     if not response.is_success:
-        raise PublisherError(f"TikTok publish: HTTP {response.status_code} {response.text[:240]}")
+        raise PublisherError(f"TikTok publish: HTTP {response.status_code}", outcome_unknown=response.status_code >= 500)
     data = response.json() if response.content else {}
     inner = data.get("data") if isinstance(data, dict) else {}
     publish_id = str((inner or {}).get("publish_id") or (inner or {}).get("id") or "").strip()
     share_url = str((inner or {}).get("share_url") or "").strip()
     if not publish_id and not share_url:
-        raise PublisherError("TikTok не вернул publish_id")
+        raise PublisherError("TikTok не вернул publish_id", outcome_unknown=True)
     if share_url:
         return {
             "status": "posted",
@@ -801,7 +805,7 @@ async def _publish_vk(
             video_id = str(body.get("video_id") or video_id).strip()
             owner_id = str(body.get("owner_id") or owner_id).strip()
             if not uploaded.is_success or not video_id or not owner_id:
-                raise PublisherError(f"VK Клипы: загрузка файла не прошла (HTTP {uploaded.status_code})")
+                raise PublisherError(f"VK Клипы: загрузка файла не прошла (HTTP {uploaded.status_code})", outcome_unknown=uploaded.status_code >= 500)
             return {
                 "status": "processing",
                 "external_id": f"{owner_id}_{video_id}",

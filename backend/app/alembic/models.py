@@ -3321,6 +3321,7 @@ class CustomContentFactorySettings(Base):
     shadowban_zero_views_threshold: Mapped[int] = mapped_column(Integer, default=3, server_default="3", nullable=False)
 
     last_enqueued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    worker_lease_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now_naive)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now_naive)
 

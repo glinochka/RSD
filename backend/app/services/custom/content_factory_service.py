@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ...alembic.models import (
+    CustomAutomation,
     CustomContentFactoryAccount,
     CustomContentFactoryPost,
     CustomContentFactorySettings,
@@ -32,6 +33,7 @@ from .content_factory_antifraud import (
     local_today,
     next_enqueue_at,
     now_utc,
+    parse_utc_naive,
     uniqualize_recipe,
     scrub_rejected_credentials,
     validate_platform_credentials,
@@ -46,6 +48,7 @@ from .content_factory_proxy import (
     proxy_public_label,
 )
 from .content_factory_publishers import check_platform_link, merge_platform_credentials
+from .content_factory_media import signed_factory_media_url
 
 SECRET_FIELDS = (
     "openai_api_key",
@@ -96,11 +99,13 @@ def _dt(value: datetime | None) -> str | None:
 
 
 async def get_or_create_settings(session: AsyncSession, automation_id: int) -> CustomContentFactorySettings:
-    row = await session.scalar(
-        select(CustomContentFactorySettings).where(
-            CustomContentFactorySettings.custom_automation_id == automation_id
-        )
+    lookup = select(CustomContentFactorySettings).where(
+        CustomContentFactorySettings.custom_automation_id == automation_id
     )
+    row = await session.scalar(lookup)
+    if row is None:
+        await session.scalar(select(CustomAutomation.id).where(CustomAutomation.id == automation_id).with_for_update())
+        row = await session.scalar(lookup)
     if row:
         if not row.content_formats:
             row.content_formats = list(DEFAULT_FORMATS)
@@ -329,7 +334,15 @@ def serialize_account(
     }
 
 
-def serialize_post(row: CustomContentFactoryPost) -> dict[str, Any]:
+def _public_media_details(data: dict[str, Any], scope: tuple[int, int]) -> dict[str, Any]:
+    public = {key: value for key, value in data.items() if key != "path"}
+    for key in ("video_url", "url"):
+        if key in public:
+            public[key] = signed_factory_media_url(public[key], scope)
+    return public
+
+
+def serialize_post(row: CustomContentFactoryPost, scope: tuple[int, int]) -> dict[str, Any]:
     return {
         "id": row.id,
         "account_id": row.account_id,
@@ -338,7 +351,7 @@ def serialize_post(row: CustomContentFactoryPost) -> dict[str, Any]:
         "external_id": row.external_id,
         "posted_url": row.posted_url,
         "caption_variant": row.caption_variant,
-        "uniqualization_applied": row.uniqualization_applied or {},
+        "uniqualization_applied": _public_media_details(row.uniqualization_applied or {}, scope),
         "views": int(row.views or 0),
         "likes": int(row.likes or 0),
         "comments": int(row.comments or 0),
@@ -351,6 +364,7 @@ def serialize_post(row: CustomContentFactoryPost) -> dict[str, Any]:
 
 
 def serialize_video(row: CustomContentFactoryVideo, include_posts: bool = True) -> dict[str, Any]:
+    scope = (row.custom_automation_id, row.id)
     payload = {
         "id": row.id,
         "status": row.status,
@@ -366,10 +380,10 @@ def serialize_video(row: CustomContentFactoryVideo, include_posts: bool = True) 
         "visual_style": row.visual_style,
         "duration_seconds": int(row.duration_seconds or 0),
         "aspect_ratio": row.aspect_ratio,
-        "video_url": row.video_url,
-        "thumbnail_url": row.thumbnail_url,
+        "video_url": signed_factory_media_url(row.video_url, scope),
+        "thumbnail_url": signed_factory_media_url(row.thumbnail_url, scope),
         "storyboard": list(row.storyboard or []),
-        "uniqualization": row.uniqualization or {},
+        "uniqualization": {key: _public_media_details(value, scope) for key, value in (row.uniqualization or {}).items() if isinstance(value, dict)},
         "uniqueness_hash": row.uniqueness_hash,
         "token_cost_usd": float(row.token_cost_usd or 0),
         "prompt_tokens": int(row.prompt_tokens or 0),
@@ -380,19 +394,22 @@ def serialize_video(row: CustomContentFactoryVideo, include_posts: bool = True) 
             "preview": bool((row.extra or {}).get("preview")),
             "note": (row.extra or {}).get("note") or "",
             "clips": list((row.extra or {}).get("clips") or []),
-            "clip_plan": list((row.extra or {}).get("clip_plan") or []),
+            "clip_plan": [_public_media_details(clip, scope) for clip in (row.extra or {}).get("clip_plan", []) if isinstance(clip, dict)],
             "clips_total": int((row.extra or {}).get("clips_total") or 0),
             "clips_done": int((row.extra or {}).get("clips_done") or 0),
             "stitched": bool((row.extra or {}).get("stitched")),
             "render_stage": (row.extra or {}).get("render_stage") or "",
             "hold_reason": (row.extra or {}).get("hold_reason") or "",
             "media_kind": (row.extra or {}).get("media_kind") or "video",
-            "slide_urls": list((row.extra or {}).get("slide_urls") or []),
+            "slide_urls": list(filter(None, (signed_factory_media_url(url, scope) for url in (row.extra or {}).get("slide_urls", [])))),
+            "sandbox": (row.extra or {}).get("sandbox"),
+            "worker_active": _video_worker_active(row),
+            "slideshow_error": (row.extra or {}).get("slideshow_error") or "",
         },
         "created_at": _dt(row.created_at),
     }
     if include_posts:
-        payload["posts"] = [serialize_post(item) for item in (row.posts or [])]
+        payload["posts"] = [serialize_post(item, scope) for item in (row.posts or [])]
         payload["views"] = sum(int(item.views or 0) for item in (row.posts or []))
         payload["likes"] = sum(int(item.likes or 0) for item in (row.posts or []))
     return payload
@@ -429,19 +446,27 @@ async def connect_account(
     preferred_proxy_id: int | None = None,
     verify: bool = True,
     link_error: str | None = None,
+    expected_account_id: int | None = None,
 ) -> CustomContentFactoryAccount:
     if platform not in PLATFORMS:
         raise ValueError(f"Неподдерживаемая площадка: {platform}")
     cleaned = validate_platform_credentials(platform, credentials, external_id=external_id)
     identity = (external_id or cleaned.get("ig_user_id") or cleaned.get("group_id") or "")[:191]
-    if identity:
-        existing = await session.scalar(
-            select(CustomContentFactoryAccount).where(
+    await session.scalar(select(CustomAutomation.id).where(CustomAutomation.id == automation_id).with_for_update())
+    existing = None
+    account_lookup = select(CustomContentFactoryAccount).where(
                 CustomContentFactoryAccount.custom_automation_id == automation_id,
                 CustomContentFactoryAccount.platform == platform,
-                CustomContentFactoryAccount.external_id == identity,
-            )
-        )
+    )
+    if expected_account_id is not None:
+        existing = await session.scalar(account_lookup.where(CustomContentFactoryAccount.id == expected_account_id))
+        if not existing or not identity or (existing.external_id and existing.external_id != identity):
+            raise ValueError("OAuth подтвердил другой канал YouTube")
+    if identity:
+        matching = await session.scalar(account_lookup.where(CustomContentFactoryAccount.external_id == identity).order_by(CustomContentFactoryAccount.id).limit(1))
+        if matching is not None and existing is not None and matching.id != existing.id:
+            raise ValueError("Этот канал уже подключён в другой строке")
+        existing = existing or matching
         if existing:
             cleaned = merge_platform_credentials(decrypt_json(existing.credentials_enc), cleaned)
             existing.credentials_enc = encrypt_json(cleaned)
@@ -461,6 +486,8 @@ async def connect_account(
                 verify=verify,
                 link_error=link_error,
             )
+            if expected_account_id is not None and not link_error and not existing.proxy_problem:
+                existing.last_error = None
             await session.flush()
             return existing
     account = CustomContentFactoryAccount(
@@ -489,6 +516,13 @@ async def connect_account(
         verify=verify,
         link_error=link_error,
     )
+    if not identity and account.external_id:
+        duplicate = await session.scalar(account_lookup.where(
+            CustomContentFactoryAccount.external_id == account.external_id,
+            CustomContentFactoryAccount.id != account.id,
+        ).limit(1))
+        if duplicate:
+            raise ValueError("Канал уже подключён. Обновите его токены в существующей строке")
     await session.flush()
     return account
 
@@ -606,15 +640,19 @@ async def list_videos(
     return list(result.scalars().unique().all()), int(total or 0)
 
 
-async def get_video(session: AsyncSession, automation_id: int, video_id: int) -> CustomContentFactoryVideo:
-    video = await session.scalar(
+async def get_video(session: AsyncSession, automation_id: int, video_id: int, *, lock: bool = False) -> CustomContentFactoryVideo:
+    query = (
         select(CustomContentFactoryVideo)
         .options(selectinload(CustomContentFactoryVideo.posts))
         .where(
             CustomContentFactoryVideo.id == video_id,
             CustomContentFactoryVideo.custom_automation_id == automation_id,
         )
+        .execution_options(populate_existing=True)
     )
+    if lock:
+        query = query.with_for_update()
+    video = await session.scalar(query)
     if not video:
         raise ValueError("Ролик не найден")
     return video
@@ -675,7 +713,13 @@ async def dashboard_snapshot(session: AsyncSession, automation_id: int) -> dict[
     posted = await session.scalar(
         select(func.count()).select_from(CustomContentFactoryPost).join(CustomContentFactoryVideo).where(
             CustomContentFactoryVideo.custom_automation_id == automation_id,
-            CustomContentFactoryPost.status.in_(("posted", "sandbox")),
+            CustomContentFactoryPost.status == "posted",
+        )
+    )
+    sandbox = await session.scalar(
+        select(func.count()).select_from(CustomContentFactoryPost).join(CustomContentFactoryVideo).where(
+            CustomContentFactoryVideo.custom_automation_id == automation_id,
+            CustomContentFactoryPost.status == "sandbox",
         )
     )
     in_flight = await session.scalar(
@@ -717,6 +761,7 @@ async def dashboard_snapshot(session: AsyncSession, automation_id: int) -> dict[
         "settings": serialize_settings(settings),
         "kpis": {
             "posted": int(posted or 0),
+            "sandbox": int(sandbox or 0),
             "in_flight": int(in_flight or 0),
             "views": int(views or 0),
             "likes": int(likes or 0),
@@ -838,40 +883,56 @@ def build_readiness(
     }
 
 
-async def retry_video(session: AsyncSession, automation_id: int, video_id: int) -> CustomContentFactoryVideo:
-    video = await get_video(session, automation_id, video_id)
-    if video.status not in {"failed", "skipped"}:
-        raise ValueError("Повторить можно только ошибочный или пропущенный ролик")
-    extra = dict(video.extra or {})
-    if extra.get("manual"):
-        extra["retried_at"] = now_utc().isoformat()
-        extra.pop("hold_reason", None)
-        video.extra = extra
-        video.status = "ready"
-        video.last_error = None
-        video.finished_at = None
-        video.updated_at = now_utc()
-        posts = list(
-            (
-                await session.execute(
-                    select(CustomContentFactoryPost).where(CustomContentFactoryPost.video_id == video.id)
-                )
-            ).scalars().all()
-        )
-        for post in posts:
-            if post.status != "failed":
-                continue
-            meta = dict(post.uniqualization_applied or {})
-            meta["attempts"] = 0
-            meta.pop("retry_after", None)
-            post.uniqualization_applied = meta
-            post.status = "pending"
-            post.hold_reason = None
-        await session.flush()
-        return video
+def _video_worker_active(video: CustomContentFactoryVideo) -> bool:
+    until = parse_utc_naive((video.extra or {}).get("worker_until"))
+    return bool(until and until > now_utc())
+
+
+def release_publication_slot(account: CustomContentFactoryAccount, meta: dict[str, Any], *, failed: bool) -> None:
+    if failed and account.posts_today_date and account.posts_today_date.isoformat() == meta.get("reserved_date"):
+        account.posts_today = max(0, int(account.posts_today or 0) - 1)
+    extra = dict(account.extra or {})
+    if meta.get("reserved_at") and extra.get("publication_reserved_at") == meta["reserved_at"]:
+        previous = meta.get("previous_reservation") if failed else None
+        if previous:
+            extra["publication_reserved_at"] = previous
+        else:
+            extra.pop("publication_reserved_at", None)
+        account.extra = extra
+    for key in ("reserved_date", "reserved_at", "previous_reservation"):
+        meta.pop(key, None)
+
+
+async def retry_video(
+    session: AsyncSession, automation_id: int, video_id: int, *, confirm_unpublished: bool = False,
+) -> CustomContentFactoryVideo:
+    video = await get_video(session, automation_id, video_id, lock=True)
+    if _video_worker_active(video) or any(post.status == "processing" for post in video.posts):
+        raise ValueError("Дождитесь завершения текущей проверки или публикации")
+    failed = [post for post in video.posts if post.status in {"failed", "sending"}]
+    if video.status not in {"failed", "skipped", "draft"} and not failed:
+        raise ValueError("У этого материала нет этапа, который можно повторить")
+    for post in failed:
+        meta = dict(post.uniqualization_applied or {})
+        if meta.get("verification_required") or post.status == "sending":
+            if not confirm_unpublished:
+                raise ValueError("Убедитесь, что материала нет на площадке, и подтвердите повтор")
+            account = await session.get(CustomContentFactoryAccount, post.account_id, with_for_update=True)
+            if account is not None:
+                release_publication_slot(account, meta, failed=True)
+            meta = {key: value for key, value in meta.items() if not key.startswith(("ig_", "tiktok_", "vk_"))}
+            post.external_id = ""
+        for key in ("retry_after", "verification_required", "processing_since", "reserved_date", "reserved_at", "previous_reservation"):
+            meta.pop(key, None)
+        meta["attempts"] = 0
+        post.uniqualization_applied = meta
+        post.status = "pending"
+        post.hold_reason = None
     extra = dict(video.extra or {})
     extra["retried_at"] = now_utc().isoformat()
-    extra.pop("hold_reason", None)
+    extra["requested"] = True
+    for key in ("hold_reason", "publish_scan_after", "worker_until", "slideshow_error"):
+        extra.pop(key, None)
     extra["kling_polls"] = 0
     extra["awaiting_kling"] = False
     plan = extra.get("clip_plan")
@@ -887,8 +948,10 @@ async def retry_video(session: AsyncSession, automation_id: int, video_id: int) 
     video.last_error = None
     video.finished_at = None
     video.updated_at = now_utc()
-    if video.script and video.hook:
-        if video.video_url:
+    if extra.get("manual"):
+        video.status = "rendering" if extra.get("needs_slideshow") and not video.video_url else "ready"
+    elif video.script and video.hook:
+        if video.video_url or extra.get("slide_urls"):
             video.status = "ready" if video.uniqueness_hash else "uniqualizing"
         else:
             video.status = "rendering"
@@ -900,8 +963,10 @@ async def retry_video(session: AsyncSession, automation_id: int, video_id: int) 
 
 
 async def skip_video(session: AsyncSession, automation_id: int, video_id: int) -> CustomContentFactoryVideo:
-    video = await get_video(session, automation_id, video_id)
-    if video.status in {"posted"}:
+    video = await get_video(session, automation_id, video_id, lock=True)
+    if _video_worker_active(video) or any(post.status == "processing" for post in video.posts):
+        raise ValueError("Дождитесь завершения текущей проверки или публикации")
+    if video.status == "posted":
         raise ValueError("Опубликованный ролик нельзя пропустить")
     video.status = "skipped"
     video.finished_at = now_utc()

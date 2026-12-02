@@ -183,6 +183,7 @@ def can_post_from_account(
     last_posted_at: datetime | None,
     stagger_min_minutes: int,
     now: datetime | None = None,
+    continuing: bool = False,
 ) -> tuple[bool, str]:
     if not is_enabled:
         return False, "Аккаунт выключен"
@@ -192,6 +193,8 @@ def can_post_from_account(
         return False, "Прогрев ещё не закончен"
     if posts_today >= max(1, int(max_posts_per_day or 1)):
         return False, "Дневной лимит постов исчерпан"
+    if continuing:
+        return True, ""
     current = now or now_utc()
     if last_posted_at:
         wait = timedelta(minutes=max(5, int(stagger_min_minutes or 25)))

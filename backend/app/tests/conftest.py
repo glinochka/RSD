@@ -109,6 +109,7 @@ _ASYNC_SESSION_MAKER_PATCH_TARGETS = (
     "app.services.website_public_forms.async_session_maker",
     "app.services.agent_public_data.async_session_maker",
     "app.router_custom.automation_router.async_session_maker",
+    "app.router_custom.dependencies.async_session_maker",
     "app.router_custom.admin_router.async_session_maker",
     "app.services.custom.account_health_worker.async_session_maker",
     "app.services.custom.chat_join_service.async_session_maker",

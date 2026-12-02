@@ -10,12 +10,13 @@ import re
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ...alembic.database import async_session_maker
 from ...alembic.models import (
+    CustomAutomation,
     CustomContentFactoryAccount,
     CustomContentFactoryPost,
     CustomContentFactorySettings,
@@ -65,6 +66,7 @@ from .content_factory_media import (
     mix_soundtrack,
     plan_clip_durations,
     public_media_url,
+    signed_factory_media_url,
     slides_to_mp4,
     synthesize_voiceover,
     uniqualize_file,
@@ -89,15 +91,34 @@ from .content_factory_service import (
     recent_hooks,
     recipes_for_video,
     record_token_usage,
+    release_publication_slot,
     reset_daily_counter,
 )
 
 KLING_POLL_LIMIT = 80
 PROCESSING_TIMEOUT = timedelta(hours=6)
+PASS_TIMEOUT_SECONDS = 1800
+PASS_COOLDOWN = timedelta(seconds=5)
+VIDEO_LEASE = timedelta(minutes=35)
+PUBLISH_SCAN_DELAY = timedelta(seconds=45)
+_RENDER_SLOTS = asyncio.Semaphore(2)
 
 logger = logging.getLogger(__name__)
 
 _JSON_BLOCK = re.compile(r"\{.*\}", re.S)
+
+
+async def _render_in_worker(function, *args, **kwargs):
+    await _RENDER_SLOTS.acquire()
+    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+
+    def finished(task: asyncio.Task) -> None:
+        _RENDER_SLOTS.release()
+        if not task.cancelled():
+            task.exception()
+
+    worker.add_done_callback(finished)
+    return await asyncio.shield(worker)
 
 
 def factory_scheduler_active(automation) -> bool:
@@ -107,11 +128,45 @@ def factory_scheduler_active(automation) -> bool:
     return False
 
 
+async def requested_factory_automations(session: AsyncSession) -> set[int]:
+    extra = CustomContentFactoryVideo.extra
+    result = await session.scalars(
+        select(CustomContentFactoryVideo.custom_automation_id).distinct().where(
+            CustomContentFactoryVideo.status.in_(tuple(VIDEO_IN_FLIGHT)),
+            or_(extra["requested"].as_boolean().is_(True), extra["manual"].as_boolean().is_(True)),
+        )
+    )
+    return set(result.all())
+
+
 async def run_content_factory_pass(automation_id: int) -> dict[str, Any]:
     async with async_session_maker() as session:
-        result = await tick(session, automation_id)
+        automation_status = await session.scalar(select(CustomAutomation.status).where(CustomAutomation.id == automation_id))
+        if not automation_status or automation_status == "archived":
+            return {"skipped": "inactive"}
+        settings = await get_or_create_settings(session, automation_id)
+        now = now_utc()
+        lease = now + VIDEO_LEASE
+        claim = await session.execute(update(CustomContentFactorySettings).where(
+            CustomContentFactorySettings.id == settings.id,
+            or_(CustomContentFactorySettings.worker_lease_until.is_(None), CustomContentFactorySettings.worker_lease_until <= now),
+        ).values(worker_lease_until=lease))
+        if claim.rowcount != 1:
+            return {"skipped": "busy"}
         await session.commit()
-        return result
+        try:
+            async with asyncio.timeout(PASS_TIMEOUT_SECONDS):
+                result = await tick(session, automation_id)
+                await session.commit()
+                return result
+        finally:
+            await session.rollback()
+            # Keep a short cooldown after a pass even if it skipped all work.
+            await session.execute(update(CustomContentFactorySettings).where(
+                CustomContentFactorySettings.custom_automation_id == automation_id,
+                CustomContentFactorySettings.worker_lease_until == lease,
+            ).values(worker_lease_until=now_utc() + PASS_COOLDOWN))
+            await session.commit()
 
 
 async def tick(session: AsyncSession, automation_id: int, *, force_enqueue: bool = False) -> dict[str, Any]:
@@ -121,12 +176,15 @@ async def tick(session: AsyncSession, automation_id: int, *, force_enqueue: bool
     enqueued = None
     synced = 0
     if settings.enabled:
-        warmup = await _advance_warmup(session, automation_id, settings)
-        shadow = await _apply_shadowban_guards(session, automation_id, settings)
         if force_enqueue or (settings.product_name or "").strip():
             enqueued = await _enqueue_if_due(session, automation_id, settings, force=force_enqueue)
+        await session.commit()
+        warmup = await _advance_warmup(session, automation_id, settings)
+        shadow = await _apply_shadowban_guards(session, automation_id, settings)
+    await session.commit()
+    processed = await _process_next_video(session, automation_id, settings, requested_only=not settings.enabled)
+    if settings.enabled:
         synced = await _sync_analytics(session, automation_id)
-    processed = await _process_next_video(session, automation_id, settings)
     return {
         "warmup_events": warmup,
         "shadowban_flags": shadow,
@@ -138,36 +196,37 @@ async def tick(session: AsyncSession, automation_id: int, *, force_enqueue: bool
     }
 
 
-async def generate_now(session: AsyncSession, automation_id: int) -> CustomContentFactoryVideo:
+async def _find_requested_video(
+    session: AsyncSession, automation_id: int, request_key: str | None, *, manual: bool,
+) -> CustomContentFactoryVideo | None:
+    automation_status = await session.scalar(select(CustomAutomation.status).where(CustomAutomation.id == automation_id).with_for_update())
+    if automation_status == "archived":
+        raise ValueError("Автоматизация в архиве")
+    if not request_key:
+        return None
+    extra = CustomContentFactoryVideo.extra
+    return await session.scalar(select(CustomContentFactoryVideo).where(
+        CustomContentFactoryVideo.custom_automation_id == automation_id,
+        extra["request_key"].as_string() == request_key,
+        func.coalesce(extra["manual"].as_boolean(), False).is_(manual),
+    ).limit(1))
+
+
+async def generate_now(
+    session: AsyncSession, automation_id: int, *, request_key: str | None = None,
+) -> CustomContentFactoryVideo:
+    existing = await _find_requested_video(session, automation_id, request_key, manual=False)
+    if existing is not None:
+        return existing
     settings = await get_or_create_settings(session, automation_id)
     if len((settings.product_name or "").strip()) < 2:
         raise ValueError("Сначала укажите продукт в настройках контент-завода")
     video = await _enqueue_if_due(session, automation_id, settings, force=True)
     if video is None:
-        raise ValueError("Не удалось поставить ролик в очередь")
-    kling_waits = 0
-    for _ in range(80):
-        current = await session.get(CustomContentFactoryVideo, video.id)
-        if not current or current.status in {"posted", "failed", "skipped", "sandbox"}:
-            break
-        before = current.status
-        await _advance_video(session, current, settings)
-        await session.flush()
-        awaiting = bool((current.extra or {}).get("awaiting_kling"))
-        if current.status == "rendering" and awaiting:
-            kling_waits += 1
-            if kling_waits > 40:
-                break
-            await asyncio.sleep(2)
-            continue
-        kling_waits = 0
-        if before in {"ready", "posting"} and current.status == "ready":
-            break
-        if current.status in {"ready", "posting"} and not settings.sandbox_mode:
-            if current.scheduled_for and current.scheduled_for > now_utc():
-                break
-    refreshed = await session.get(CustomContentFactoryVideo, video.id)
-    return refreshed or video
+        raise ValueError("Очередь заполнена. Дождитесь завершения или пропустите ненужный ролик")
+    if request_key:
+        video.extra = {**video.extra, "request_key": request_key}
+    return video
 
 
 async def _enqueue_if_due(
@@ -177,6 +236,13 @@ async def _enqueue_if_due(
     *,
     force: bool = False,
 ) -> CustomContentFactoryVideo | None:
+    if not force:
+        status = await session.scalar(select(CustomAutomation.status).where(CustomAutomation.id == automation_id).with_for_update(key_share=True))
+        if not status or status == "archived":
+            return None
+        await session.refresh(settings, with_for_update=True)
+        if not settings.enabled:
+            return None
     queued_count = int(
         await session.scalar(
             select(func.count()).select_from(CustomContentFactoryVideo).where(
@@ -186,7 +252,7 @@ async def _enqueue_if_due(
         )
         or 0
     )
-    if queued_count >= 5 and not force:
+    if queued_count >= (20 if force else 5):
         return None
     if not force and not (settings.product_name or "").strip():
         return None
@@ -211,7 +277,7 @@ async def _enqueue_if_due(
         hashtags=[],
         storyboard=[],
         uniqualization={},
-        extra={"media_kind": media_kind},
+        extra={"media_kind": media_kind, "requested": force, "sandbox": bool(settings.sandbox_mode)},
         created_at=now_utc(),
         updated_at=now_utc(),
     )
@@ -226,9 +292,17 @@ def _has_processing_posts(video: CustomContentFactoryVideo) -> bool:
     return any(getattr(post, "status", None) == "processing" for post in (video.posts or []))
 
 
+def _video_sandbox_mode(video: CustomContentFactoryVideo, posts: list[CustomContentFactoryPost]) -> bool:
+    mode = (video.extra or {}).get("sandbox")
+    if isinstance(mode, bool):
+        return mode
+    # Legacy drafts have no persisted mode. Only a recorded live attempt proves live intent.
+    return not any(post.status in {"sending", "processing", "posted"} for post in posts)
+
+
 def _publish_time_blocked(video: CustomContentFactoryVideo, settings: CustomContentFactorySettings) -> bool:
     """True when a new publish should wait. Platform polling still runs."""
-    if settings.sandbox_mode or _has_processing_posts(video):
+    if _has_processing_posts(video) or _video_sandbox_mode(video, video.posts or []):
         return False
     if video.scheduled_for and video.scheduled_for > now_utc():
         return True
@@ -244,24 +318,24 @@ def _publish_time_blocked(video: CustomContentFactoryVideo, settings: CustomCont
 
 
 async def _claim_video(session: AsyncSession, video: CustomContentFactoryVideo) -> bool:
-    """Compare-and-set on Postgres so two app instances do not advance the same row."""
-    connection = await session.connection()
-    if connection.dialect.name != "postgresql":
-        return True
-    seen_at = video.updated_at
     now = now_utc()
+    extra = dict(video.extra or {})
+    leased_until = parse_utc_naive(str(extra.get("worker_until") or ""))
+    if leased_until and leased_until > now:
+        return False
+    extra["worker_until"] = (now + VIDEO_LEASE).isoformat()
     result = await session.execute(
         update(CustomContentFactoryVideo)
         .where(
             CustomContentFactoryVideo.id == video.id,
             CustomContentFactoryVideo.status == video.status,
-            CustomContentFactoryVideo.updated_at == seen_at,
+            CustomContentFactoryVideo.updated_at == video.updated_at,
         )
-        .values(updated_at=now)
+        .values(updated_at=now, extra=extra)
     )
     if int(result.rowcount or 0) != 1:
         return False
-    video.updated_at = now
+    await session.commit()
     return True
 
 
@@ -270,17 +344,28 @@ async def _load_inflight(
     automation_id: int,
     *,
     limit: int = 8,
+    requested_only: bool = False,
+    publishing: bool = False,
 ) -> list[CustomContentFactoryVideo]:
-    result = await session.execute(
-        select(CustomContentFactoryVideo)
+    now = now_utc().isoformat()
+    extra = CustomContentFactoryVideo.extra
+    query = (select(CustomContentFactoryVideo)
         .options(selectinload(CustomContentFactoryVideo.posts))
         .where(
             CustomContentFactoryVideo.custom_automation_id == automation_id,
             CustomContentFactoryVideo.status.in_(tuple(VIDEO_IN_FLIGHT)),
+            or_(extra["worker_until"].as_string().is_(None), extra["worker_until"].as_string() <= now),
         )
-        .order_by(CustomContentFactoryVideo.scheduled_for.asc(), CustomContentFactoryVideo.id.asc())
-        .limit(limit)
     )
+    if requested_only:
+        query = query.where(or_(extra["requested"].as_boolean().is_(True), extra["manual"].as_boolean().is_(True)))
+    if publishing:
+        query = query.where(CustomContentFactoryVideo.status.in_(("ready", "posting")))
+        due = extra["publish_scan_after"].as_string()
+        query = query.where(or_(due.is_(None), due <= now)).order_by(due.asc().nulls_first())
+    else:
+        query = query.where(CustomContentFactoryVideo.status.not_in(("ready", "posting")))
+    result = await session.execute(query.order_by(CustomContentFactoryVideo.scheduled_for.asc(), CustomContentFactoryVideo.id.asc()).limit(limit))
     return list(result.scalars().unique().all())
 
 
@@ -288,25 +373,28 @@ async def _process_next_video(
     session: AsyncSession,
     automation_id: int,
     settings: CustomContentFactorySettings,
+    *,
+    requested_only: bool = False,
 ) -> CustomContentFactoryVideo | None:
-    """Advance generation even while an older video is waiting to publish."""
-    videos = await _load_inflight(session, automation_id)
-    if not videos:
-        return None
-    generation = next((item for item in videos if item.status not in {"ready", "posting"}), None)
-    publishing = next((item for item in videos if item.status in {"ready", "posting"}), None)
     progressed: CustomContentFactoryVideo | None = None
-    heavy_render = generation is not None and generation.status == "uniqualizing"
-    if generation is not None and await _claim_video(session, generation):
-        await _advance_video(session, generation, settings)
-        progressed = generation
-    if publishing is not None and publishing is not generation and not heavy_render:
-        if _publish_time_blocked(publishing, settings):
-            return progressed or publishing
-        if await _claim_video(session, publishing):
-            await _advance_video(session, publishing, settings)
-            progressed = publishing
-    return progressed or videos[0]
+    for publishing in (True, False):
+        videos = await _load_inflight(session, automation_id, requested_only=requested_only, publishing=publishing)
+        for video in videos:
+            if not await _claim_video(session, video):
+                continue
+            blocked = publishing and _publish_time_blocked(video, settings)
+            if not blocked:
+                await _advance_video(session, video, settings)
+                progressed = video
+            extra = dict(video.extra or {})
+            extra.pop("worker_until", None)
+            if publishing and video.status in {"ready", "posting"}:
+                extra["publish_scan_after"] = (now_utc() + PUBLISH_SCAN_DELAY).isoformat()
+            video.extra = extra
+            await session.commit()
+            if not blocked:
+                break
+    return progressed
 
 
 async def _advance_video(
@@ -316,7 +404,9 @@ async def _advance_video(
 ) -> None:
     try:
         if bool((video.extra or {}).get("manual")):
-            if video.status in {"ready", "posting"}:
+            if video.status == "rendering":
+                await _render_uploaded_slides(video)
+            elif video.status in {"ready", "posting"}:
                 await _post_video(session, video, settings)
             video.updated_at = now_utc()
             return
@@ -797,8 +887,8 @@ async def _stitch_clips(video: CustomContentFactoryVideo) -> None:
     master = folder / "master.mp4"
     extra["render_stage"] = "stitch"
     video.extra = extra
-    concat_clips(paths, master)
-    thumb = write_thumbnail(master, folder / "thumb.jpg")
+    await _render_in_worker(concat_clips, paths, master)
+    thumb = await _render_in_worker(write_thumbnail, master, folder / "thumb.jpg")
     extra["preview"] = False
     extra["stitched"] = True
     extra["awaiting_kling"] = False
@@ -911,9 +1001,9 @@ async def _render_carousel(
     extra["awaiting_kling"] = False
     show = folder / "slideshow.mp4"
     try:
-        slides_to_mp4(paths, show, seconds=2.4)
+        await _render_in_worker(slides_to_mp4, paths, show, seconds=2.4)
         video.video_url = public_media_url(show)
-        thumb = write_thumbnail(show, folder / "thumb.jpg")
+        thumb = await _render_in_worker(write_thumbnail, show, folder / "thumb.jpg")
         if thumb:
             video.thumbnail_url = public_media_url(thumb)
     except Exception as exc:
@@ -1082,7 +1172,7 @@ async def _attach_soundtrack(
     voice_path = None
     note = ""
     if want_bed or mode == "voice":
-        bed_path = write_music_bed(folder / "bed.wav", seed=f"{video.id}:{video.hook}")
+        bed_path = await _render_in_worker(write_music_bed, folder / "bed.wav", seed=f"{video.id}:{video.hook}")
     if want_voice:
         speech = voiceover_lines(video)
         api_key = decrypted_secret(settings, "elevenlabs_api_key")
@@ -1111,7 +1201,8 @@ async def _attach_soundtrack(
     dest = folder / "with-audio.mp4"
     volume = max(0, min(100, int(getattr(settings, "music_volume", 32) or 32))) / 100.0
     try:
-        mix_soundtrack(
+        await _render_in_worker(
+            mix_soundtrack,
             video=master,
             dest=dest,
             bed=bed_path,
@@ -1179,7 +1270,8 @@ async def _uniqualize(
                 recipe["video_url"], recipe["path"] = shared
                 continue
             dest = folder / f"uniq-{platform}.mp4"
-            uniqualize_file(
+            await _render_in_worker(
+                uniqualize_file,
                 source=master,
                 dest=dest,
                 recipe=recipe,
@@ -1195,7 +1287,11 @@ async def _uniqualize(
                 recipe["video_url"] = video.video_url
     video.uniqualization = recipes
     video.uniqueness_hash = digest
-    video.status = "ready"
+    extra = video.extra or {}
+    preview_only = extra.get("preview") and not video.video_url and not extra.get("slide_urls")
+    video.status = "draft" if preview_only and not extra.get("sandbox", settings.sandbox_mode) else "ready"
+    if video.status == "draft":
+        video.finished_at = now_utc()
     video.last_error = None
 
 
@@ -1214,7 +1310,14 @@ def _mark_publish_failure(post: CustomContentFactoryPost, account: CustomContent
 def _failure_keeps_video(post: CustomContentFactoryPost) -> bool:
     if post.status != "failed":
         return False
-    return int((post.uniqualization_applied or {}).get("attempts") or 0) < PUBLISH_ATTEMPT_LIMIT
+    meta = post.uniqualization_applied or {}
+    return not meta.get("verification_required") and int(meta.get("attempts") or 0) < PUBLISH_ATTEMPT_LIMIT
+
+
+def _require_publication_verification(post: CustomContentFactoryPost) -> None:
+    post.status = "failed"
+    post.hold_reason = "Проверьте на площадке, была ли публикация, прежде чем повторить"
+    post.uniqualization_applied = {**(post.uniqualization_applied or {}), "verification_required": True}
 
 
 async def _post_video(
@@ -1230,18 +1333,22 @@ async def _post_video(
         ).scalars().all()
     )
     existing = {post.account_id: post for post in existing_rows}
+    outstanding = {post.account_id for post in existing_rows if post.status in {"sending", "processing"}}
     accounts = list(
         (
             await session.execute(
                 select(CustomContentFactoryAccount).where(
                     CustomContentFactoryAccount.custom_automation_id == video.custom_automation_id,
-                    CustomContentFactoryAccount.is_enabled.is_(True),
+                    or_(CustomContentFactoryAccount.is_enabled.is_(True), CustomContentFactoryAccount.id.in_(outstanding)),
                 )
             )
         ).scalars().all()
     )
     extra = dict(video.extra or {})
     manual = bool(extra.get("manual"))
+    sandbox = _video_sandbox_mode(video, existing_rows)
+    extra["sandbox"] = sandbox
+    video.extra = extra
     manual_account_id = int(extra.get("manual_account_id") or 0) if manual else 0
     if manual_account_id:
         accounts = [item for item in accounts if int(item.id) == manual_account_id]
@@ -1251,27 +1358,29 @@ async def _post_video(
         video.extra = extra
         video.last_error = None
         return
-    needs_poll = any(post.status == "processing" for post in existing_rows)
-    if not settings.sandbox_mode and not needs_poll and not manual:
-        if not in_posting_window(
-            timezone_name=settings.timezone,
-            start=settings.posting_window_start,
-            end=settings.posting_window_end,
-        ):
-            video.status = "ready"
-            extra["hold_reason"] = "Вне окна публикаций"
-            video.extra = extra
-            return
-        if video.scheduled_for and video.scheduled_for > now_utc():
-            video.status = "ready"
-            video.extra = extra
-            return
+    outside_window = not manual and not in_posting_window(
+        timezone_name=settings.timezone, start=settings.posting_window_start, end=settings.posting_window_end,
+    )
+    scheduled_later = video.scheduled_for and video.scheduled_for > now_utc()
     video.status = "posting"
     stagger_until = parse_utc_naive(str(extra.get("next_publish_at") or ""))
-    stagger_open = bool(settings.sandbox_mode) or stagger_until is None or now_utc() >= stagger_until
+    stagger_open = sandbox or stagger_until is None or now_utc() >= stagger_until
     attempted_this_tick = 0
+    media_scope = (video.custom_automation_id, video.id)
+    slides = list(filter(None, (
+        signed_factory_media_url(url, media_scope, for_provider=True) for url in extra.get("slide_urls", [])
+    ))) if extra.get("media_kind") == "carousel" else None
     for account in accounts:
-        reset_daily_counter(account, timezone_name=settings.timezone or "Europe/Moscow")
+        post = existing.get(account.id)
+        may_finalize = post is not None and post.status == "processing" and account.platform in {"instagram", "vk"}
+        if not sandbox:
+            locked = await session.get(CustomContentFactoryAccount, account.id, populate_existing=True, with_for_update=True)
+            if locked is None or (not locked.is_enabled and account.id not in outstanding):
+                await session.commit()
+                continue
+            reset_daily_counter(account, timezone_name=settings.timezone or "Europe/Moscow")
+        reserved_date = (post.uniqualization_applied or {}).get("reserved_date") if post is not None else None
+        reserved_today = bool(reserved_date and account.posts_today_date and reserved_date == account.posts_today_date.isoformat())
         progress = warmup_progress(
             started_at=account.warmup_started_at,
             completed_at=account.warmup_completed_at,
@@ -1285,19 +1394,21 @@ async def _post_video(
             owner_confirmed=bool((account.extra or {}).get("owner_confirmed")),
             ramp=False if manual else bool((account.extra or {}).get("apply_post_ramp")),
         )
-        if settings.sandbox_mode:
+        if sandbox:
             allowed, reason = True, ""
         else:
+            pending_at = parse_utc_naive((account.extra or {}).get("publication_reserved_at"))
+            latest = max((stamp for stamp in (account.last_posted_at, pending_at) if stamp), default=None)
             allowed, reason = can_post_from_account(
                 status=account.status,
                 is_enabled=account.is_enabled,
                 warmup=progress,
-                posts_today=int(account.posts_today or 0),
+                posts_today=max(0, int(account.posts_today or 0) - int(may_finalize and reserved_today)),
                 max_posts_per_day=daily_cap,
-                last_posted_at=account.last_posted_at,
+                last_posted_at=latest,
                 stagger_min_minutes=int(settings.stagger_min_minutes or 25),
+                continuing=may_finalize,
             )
-        post = existing.get(account.id)
         if post is None:
             post = CustomContentFactoryPost(
                 video_id=video.id,
@@ -1309,35 +1420,63 @@ async def _post_video(
             session.add(post)
             await session.flush()
             existing[account.id] = post
-        if post.status in {"posted", "sandbox"}:
+        original_status = post.status
+        meta = dict(post.uniqualization_applied or {})
+        can_send = original_status != "processing" or may_finalize
+        if original_status in {"posted", "sandbox", "skipped"} or meta.get("verification_required"):
+            await session.commit()
             continue
-        if post.status == "processing":
-            started = parse_utc_naive(str((post.uniqualization_applied or {}).get("processing_since") or ""))
+        if not sandbox and account.platform == "pinterest" and not extra.get("slide_urls"):
+            post.status = "skipped"
+            post.hold_reason = "Pinterest: для публикации нужна фото-карусель"
+            await session.commit()
+            continue
+        if original_status == "sending":
+            _require_publication_verification(post)
+            await session.commit()
+            continue
+        if original_status == "processing":
+            started = parse_utc_naive(str(meta.get("processing_since") or ""))
             if started and now_utc() - started > PROCESSING_TIMEOUT:
-                _mark_publish_failure(post, account, "Площадка не подтвердила публикацию за 6 часов")
+                _require_publication_verification(post)
+                await session.commit()
                 attempted_this_tick += 1
                 continue
-        if post.status == "failed":
-            meta = post.uniqualization_applied or {}
+        if original_status == "failed":
             due = publish_attempt_due(
                 attempts=int(meta.get("attempts") or 0),
                 retry_after=parse_utc_naive(str(meta.get("retry_after") or "")),
             )
             if not due:
+                await session.commit()
                 continue
-        if not allowed and post.status != "processing":
-            post.status = "held"
+        if not sandbox and can_send and (outside_window or scheduled_later or settings.sandbox_mode or not account.is_enabled or account.status == "paused"):
+            if original_status != "processing":
+                post.status = "held"
+            post.hold_reason = (
+                "Боевой режим приостановлен" if settings.sandbox_mode else
+                "Аккаунт на паузе" if not account.is_enabled or account.status == "paused" else
+                "Вне окна публикаций"
+            )
+            await session.commit()
+            continue
+        if not allowed and can_send:
+            if original_status != "processing":
+                post.status = "held"
             post.hold_reason = reason
+            await session.commit()
             continue
         if not stagger_open and post.status != "processing":
             if post.status not in {"held", "failed"}:
                 post.status = "pending"
                 post.hold_reason = "Пауза между аккаунтами"
+            await session.commit()
             continue
-        if not settings.sandbox_mode and attempted_this_tick >= 1 and post.status != "processing":
+        if not sandbox and attempted_this_tick >= 1 and post.status != "processing":
             if post.status not in {"held", "failed"}:
                 post.status = "pending"
                 post.hold_reason = "Пауза между аккаунтами"
+            await session.commit()
             continue
         recipe_map = video.uniqualization or {}
         recipe = dict(recipe_map.get(f"{account.platform}:{account.id}") or recipe_map.get(account.platform) or {})
@@ -1354,7 +1493,7 @@ async def _post_video(
             hashtags=list(video.hashtags or []),
         )
         proxy_url = ""
-        if not settings.sandbox_mode:
+        if not sandbox:
             proxy_url = await proxy_url_for_account(session, account)
             if not proxy_url:
                 if post.status != "processing":
@@ -1362,48 +1501,100 @@ async def _post_video(
                     post.hold_reason = PROXY_MISSING
                 if not str(account.last_error or "").strip():
                     account.last_error = PROXY_MISSING
+                await session.commit()
                 continue
+            if can_send:
+                controls = await session.execute(select(
+                    CustomContentFactorySettings.enabled, CustomContentFactorySettings.sandbox_mode, CustomAutomation.status,
+                ).join(CustomAutomation, CustomAutomation.id == CustomContentFactorySettings.custom_automation_id).where(
+                    CustomContentFactorySettings.id == settings.id,
+                ))
+                active, preview_now, automation_status = controls.one()
+                archived = automation_status == "archived"
+                if archived or preview_now or (not active and not extra.get("requested") and not manual):
+                    if original_status != "processing":
+                        post.status = "held"
+                    post.hold_reason = (
+                        "Автоматизация в архиве" if archived else
+                        "Боевой режим приостановлен" if preview_now else "Автоматическая публикация на паузе"
+                    )
+                    await session.commit()
+                    continue
+        reserved_now = not sandbox and (original_status != "processing" or (may_finalize and not reserved_today))
+        if reserved_now:
+            meta["reserved_date"] = account.posts_today_date.isoformat()
+            meta["previous_reservation"] = (account.extra or {}).get("publication_reserved_at")
+            meta["reserved_at"] = now_utc().isoformat()
+            account.extra = {**(account.extra or {}), "publication_reserved_at": meta["reserved_at"]}
+            account.posts_today = int(account.posts_today or 0) + 1
+        if not sandbox and can_send:
+            post.status = "sending"
+            post.uniqualization_applied = meta
+        await session.commit()
         try:
             result = await publish_to_platform(
                 platform=account.platform,
                 credentials=decrypt_json(account.credentials_enc),
-                video_url=str(recipe.get("video_url") or video.video_url or ""),
+                video_url=signed_factory_media_url(recipe.get("video_url") or video.video_url, media_scope, for_provider=True),
                 title=(video.hook or video.idea or settings.product_name or "Ролик")[:100],
                 caption=variant,
-                sandbox=bool(settings.sandbox_mode),
+                sandbox=sandbox,
                 video_id=video.id,
                 account_id=account.id,
                 publisher_state=publisher_state,
-                image_urls=list((video.extra or {}).get("slide_urls") or [])
-                if str((video.extra or {}).get("media_kind") or "") == "carousel"
-                else None,
+                image_urls=slides,
                 proxy_url=proxy_url or None,
             )
         except PublisherError as exc:
-            _mark_publish_failure(post, account, str(exc))
+            if exc.outcome_unknown:
+                _require_publication_verification(post)
+            elif original_status == "processing":
+                post.status = original_status
+                post.hold_reason = "Не удалось проверить статус на площадке. Проверка повторится"
+            else:
+                if reserved_now:
+                    await session.refresh(account, with_for_update=True)
+                    release_publication_slot(account, meta, failed=True)
+                    post.uniqualization_applied = meta
+                _mark_publish_failure(post, account, str(exc))
+            await session.commit()
             attempted_this_tick += 1
             continue
         except Exception as exc:
             logger.exception("Content factory publish failed video=%s account=%s", video.id, account.id)
-            _mark_publish_failure(post, account, str(exc))
+            if original_status == "processing" and not may_finalize:
+                post.hold_reason = "Не удалось проверить статус на площадке. Проверка повторится"
+            elif sandbox:
+                _mark_publish_failure(post, account, str(exc))
+            else:
+                _require_publication_verification(post)
+            await session.commit()
             attempted_this_tick += 1
             continue
-        status = str(result.get("status") or "posted")
+        status = str(result.get("status") or "")
+        if status not in {"posted", "sandbox", "processing"} or (not sandbox and not result.get("external_id")):
+            _require_publication_verification(post)
+            await session.commit()
+            attempted_this_tick += 1
+            continue
         post.status = status
         post.external_id = str(result.get("external_id") or "")
         post.posted_url = str(result.get("posted_url") or "")
         post.caption_variant = variant
-        applied = dict(recipe)
+        applied = {**meta, **recipe}
         if isinstance(result.get("publisher_state"), dict):
             applied.update(result["publisher_state"])
         if status == "processing" and not applied.get("processing_since"):
             applied["processing_since"] = now_utc().isoformat()
-        post.uniqualization_applied = applied
         post.hold_reason = str(result.get("note") or "") or None
-        if status == "posted" and not settings.sandbox_mode:
+        if status == "posted" and not sandbox:
+            await session.refresh(account, with_for_update=True)
+            reset_daily_counter(account, timezone_name=settings.timezone or "Europe/Moscow")
             post.posted_at = now_utc()
             account.last_posted_at = now_utc()
-            account.posts_today = int(account.posts_today or 0) + 1
+            if meta.get("reserved_date") != account.posts_today_date.isoformat():
+                account.posts_today = int(account.posts_today or 0) + 1
+            release_publication_slot(account, applied, failed=False)
             account.last_error = None
             if account.status in {"connected", "ready", "warming"}:
                 account.status = "ready"
@@ -1415,14 +1606,14 @@ async def _post_video(
         elif status == "sandbox":
             post.posted_at = now_utc()
             account.last_error = None
+        post.uniqualization_applied = applied
         attempted_this_tick += 1
         bundle = result.get("token_bundle")
         if isinstance(bundle, dict) and bundle:
             account.credentials_enc = encrypt_json(
                 merge_platform_credentials(decrypt_json(account.credentials_enc), bundle)
             )
-        if not settings.sandbox_mode and post.external_id:
-            await session.commit()
+        await session.commit()
     statuses = [item.status for item in existing.values()]
     has_retryable = any(_failure_keeps_video(item) for item in existing.values())
     video.status = settle_publish_status(statuses, has_retryable_failure=has_retryable)
@@ -1454,6 +1645,33 @@ async def _post_video(
 
 _OWN_IMAGE = {".png", ".jpg", ".jpeg", ".webp"}
 _OWN_VIDEO = {".mp4", ".mov", ".webm"}
+FACTORY_UPLOAD_LIMIT = 19 * 1024 * 1024
+
+
+def _uploaded_media_matches(suffix: str, blob: bytes) -> bool:
+    if suffix == ".png":
+        return blob.startswith(b"\x89PNG\r\n\x1a\n")
+    if suffix in {".jpg", ".jpeg"}:
+        return blob.startswith(b"\xff\xd8\xff")
+    if suffix == ".webp":
+        return blob[:4] == b"RIFF" and blob[8:12] == b"WEBP"
+    if suffix == ".webm":
+        return blob.startswith(b"\x1aE\xdf\xa3")
+    return blob[4:8] in {b"ftyp", b"moov", b"mdat", b"wide"}
+
+
+async def _render_uploaded_slides(video: CustomContentFactoryVideo) -> None:
+    extra = dict(video.extra or {})
+    folder = video_dir(video.custom_automation_id, video.id)
+    show = folder / "slideshow.mp4"
+    try:
+        await _render_in_worker(slides_to_mp4, [folder / name for name in extra["slide_names"]], show)
+        video.video_url = public_media_url(show)
+    except Exception:
+        logger.warning("Could not render slideshow for content factory video %s", video.id, exc_info=True)
+        extra["slideshow_error"] = "Не удалось собрать видео из кадров"
+    video.extra = extra
+    video.status = "ready"
 
 
 async def publish_own_material(
@@ -1465,8 +1683,9 @@ async def publish_own_material(
     caption: str,
     media_kind: str,
     files: list[tuple[str, bytes]],
+    request_key: str | None = None,
 ) -> CustomContentFactoryVideo:
-    """Publish the owner's file through the same poster. Do not regenerate it."""
+    """Validate and queue material for the chosen account."""
     from pathlib import Path
 
     kind = str(media_kind or "").strip().lower()
@@ -1476,13 +1695,34 @@ async def publish_own_material(
         raise ValueError("Для ролика нужен один файл")
     if kind == "carousel" and not (2 <= len(files) <= 10):
         raise ValueError("Для карусели нужно от 2 до 10 фото в порядке публикации")
+    existing = await _find_requested_video(session, automation_id, request_key, manual=True)
+    if existing is not None:
+        return existing
+    queued = await session.scalar(select(func.count()).select_from(CustomContentFactoryVideo).where(
+        CustomContentFactoryVideo.custom_automation_id == automation_id,
+        CustomContentFactoryVideo.status.in_(tuple(VIDEO_IN_FLIGHT)),
+    ))
+    if (queued or 0) >= 20:
+        raise ValueError("Очередь заполнена. Дождитесь завершения или пропустите ненужный материал")
     account = await session.get(CustomContentFactoryAccount, int(account_id))
     if account is None or int(account.custom_automation_id) != int(automation_id) or not account.is_enabled:
         raise ValueError("Аккаунт завода не найден")
     text = str(caption or "").strip()
-    headline = str(title or "").strip() or text[:100] or "Свой материал"
-    if not text and not headline:
+    headline = str(title or "").strip() or text[:100]
+    if not headline:
         raise ValueError("Нужно описание")
+    if sum(len(blob) for _, blob in files) > FACTORY_UPLOAD_LIMIT:
+        raise ValueError("Материалы должны занимать не более 19 МБ")
+    allowed = _OWN_IMAGE if kind == "carousel" else _OWN_VIDEO
+    names: list[str] = []
+    for index, (name, blob) in enumerate(files):
+        suffix = Path(str(name or "")).suffix.lower()
+        if suffix not in allowed or not _uploaded_media_matches(suffix, blob):
+            raise ValueError(f"Файл {index + 1}: содержимое не соответствует поддерживаемому формату")
+        names.append(f"slide-{index:02d}{suffix}" if kind == "carousel" else f"own{suffix}")
+    settings = await get_or_create_settings(session, automation_id)
+    if not settings.sandbox_mode and kind == "video" and account.platform == "pinterest":
+        raise ValueError("Для Pinterest выберите фото-карусель")
     now = now_utc()
     video = CustomContentFactoryVideo(
         custom_automation_id=automation_id,
@@ -1503,6 +1743,9 @@ async def publish_own_material(
         uniqueness_hash=hashlib.sha256(f"manual:{account_id}:{now.isoformat()}:{headline}".encode()).hexdigest(),
         extra={
             "manual": True,
+            "requested": True,
+            "request_key": request_key,
+            "sandbox": bool(settings.sandbox_mode),
             "manual_account_id": int(account.id),
             "media_kind": kind,
             "source": "manual",
@@ -1514,38 +1757,23 @@ async def publish_own_material(
     await session.flush()
     folder = video_dir(automation_id, video.id)
     urls: list[str] = []
-    names: list[str] = []
-    for index, (name, blob) in enumerate(files):
-        if not blob:
-            raise ValueError("Пустой файл")
-        suffix = Path(str(name or "")).suffix.lower()
-        allowed = _OWN_IMAGE if kind == "carousel" else _OWN_VIDEO
-        if suffix not in allowed:
-            raise ValueError("Формат файла эта площадка в таком виде не примет")
-        filename = f"slide-{index:02d}{suffix}" if kind == "carousel" else f"own{suffix}"
+    for filename, (_, blob) in zip(names, files, strict=True):
         dest = folder / filename
-        dest.write_bytes(blob)
+        await asyncio.to_thread(dest.write_bytes, blob)
         urls.append(public_media_url(dest))
-        names.append(filename)
     extra = dict(video.extra or {})
     extra["slide_names"] = names
     if kind == "carousel":
         extra["slide_urls"] = urls
         extra["slides_done"] = len(urls)
         video.storyboard = [{"visual": name, "voiceover": ""} for name in names]
-        show = folder / "slideshow.mp4"
-        try:
-            slides_to_mp4([folder / name for name in names], show, seconds=2.4)
-            video.video_url = public_media_url(show)
-        except Exception as exc:
-            extra["slideshow_error"] = str(exc)[:300]
-            video.video_url = None
+        if account.platform in {"youtube", "vk"}:
+            extra["needs_slideshow"] = True
+            video.status = "rendering"
     else:
         video.video_url = urls[0]
     extra["note"] = "Свой материал. Завод его не перегенерирует."
     video.extra = extra
-    settings = await get_or_create_settings(session, automation_id)
-    await _post_video(session, video, settings)
     await session.flush()
     return video
 
@@ -1707,6 +1935,8 @@ async def _apply_shadowban_guards(
 
 
 async def _sync_analytics(session: AsyncSession, automation_id: int) -> int:
+    last_attempt = CustomContentFactoryPost.uniqualization_applied["analytics_attempted_at"].as_string()
+    before = (now_utc() - timedelta(minutes=15)).isoformat()
     result = await session.execute(
         select(CustomContentFactoryPost)
         .join(CustomContentFactoryVideo)
@@ -1715,21 +1945,26 @@ async def _sync_analytics(session: AsyncSession, automation_id: int) -> int:
             CustomContentFactoryVideo.custom_automation_id == automation_id,
             CustomContentFactoryPost.status == "posted",
             CustomContentFactoryPost.external_id != "",
+            or_(last_attempt.is_(None), last_attempt <= before),
         )
         .order_by(
-            CustomContentFactoryPost.analytics_synced_at.is_(None).desc(),
-            CustomContentFactoryPost.posted_at.asc(),
+            last_attempt.asc().nulls_first(),
+            CustomContentFactoryPost.posted_at.desc(),
+            CustomContentFactoryPost.id.asc(),
         )
-        .limit(12)
+        .limit(4)
     )
     updated = 0
     for post in result.scalars().all():
+        post.uniqualization_applied = {**(post.uniqualization_applied or {}), "analytics_attempted_at": now_utc().isoformat()}
+        await session.commit()
         account = post.account
         if not account:
             continue
         proxy_url = await proxy_url_for_account(session, account)
         if not proxy_url:
             continue
+        await session.commit()
         stats = await fetch_post_analytics(
             platform=post.platform,
             credentials=decrypt_json(account.credentials_enc),

@@ -9,6 +9,12 @@ import '../../../styles/customSolutionNav.css';
 import '../../../styles/customNeuro.css';
 import '../../../styles/customContentFactory.css';
 
+const MAX_UPLOAD_BYTES = 19 * 1024 * 1024;
+
+const releaseOwnCards = (cards) => {
+  cards.forEach((card) => URL.revokeObjectURL(card.preview));
+};
+
 const CustomAutomationContentFactoryResultsPage = () => {
   const { id } = useParams();
   const [data, setData] = useState(null);
@@ -26,14 +32,36 @@ const CustomAutomationContentFactoryResultsPage = () => {
   const [ownCaption, setOwnCaption] = useState('');
   const [ownCards, setOwnCards] = useState([]);
   const dragIndex = useRef(null);
+  const loadSequence = useRef(0);
+  const generateKey = useRef(null);
+  const uploadKey = useRef(null);
+  const previews = useRef([]);
+
+  useEffect(() => {
+    previews.current = ownCards;
+  }, [ownCards]);
+
+  useEffect(() => () => releaseOwnCards(previews.current), []);
+
+  useEffect(() => {
+    generateKey.current = null;
+  }, [id]);
+
+  useEffect(() => {
+    uploadKey.current = null;
+  }, [id, ownAccount, ownKind, ownTitle, ownCaption, ownCards]);
 
   const loadAll = useCallback(async () => {
+    const sequence = ++loadSequence.current;
     const [overview, videoData, tokenData, accountData] = await Promise.all([
       customService.getContentFactory(id),
       customService.getContentFactoryVideos(id, { status: statusFilter || undefined, limit: 40 }),
       customService.getContentFactoryTokens(id),
       customService.getContentFactoryAccounts(id),
     ]);
+    if (sequence !== loadSequence.current) {
+      return;
+    }
     setData(overview);
     setVideos(videoData.items || []);
     setAccounts(accountData.items || []);
@@ -63,16 +91,29 @@ const CustomAutomationContentFactoryResultsPage = () => {
     if (inFlight <= 0) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      loadAll().catch(() => {});
-    }, 15000);
-    return () => window.clearInterval(timer);
+    let active = true;
+    let timer;
+    const refresh = async () => {
+      if (document.visibilityState === 'visible') {
+        await loadAll().catch(() => {});
+      }
+      if (active) {
+        timer = window.setTimeout(refresh, 5000);
+      }
+    };
+    timer = window.setTimeout(refresh, 5000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [inFlight, loadAll]);
 
   const settings = data?.settings || {};
   const kpis = data?.kpis || {};
   const readiness = data?.readiness || { items: [], can_generate: true };
   const nextSlot = data?.next_slot || {};
+  const ownPlatform = accounts.find((account) => String(account.id) === ownAccount)?.platform;
+  const ownBytes = ownCards.reduce((total, card) => total + card.file.size, 0);
 
   const persistEnabled = async (enabled) => {
     if (enabled && !(data?.settings?.product_name || '').trim()) {
@@ -83,7 +124,7 @@ const CustomAutomationContentFactoryResultsPage = () => {
     setError(null);
     try {
       await customService.updateContentFactorySettings(id, { enabled });
-      setMessage(enabled ? 'Завод включён — очередь пойдёт сама' : 'Завод на паузе');
+      setMessage(enabled ? 'Автоматическая генерация включена' : 'Автоматическая генерация на паузе. Ручные задачи продолжат работу.');
       await loadAll();
     } catch (err) {
       setError(err.message || 'Не удалось сохранить');
@@ -101,8 +142,11 @@ const CustomAutomationContentFactoryResultsPage = () => {
     setError(null);
     setMessage(null);
     try {
-      const video = await customService.generateContentFactoryVideo(id);
-      setMessage(`Ролик #${video.id}: ${CF_STATUS[video.status] || video.status}`);
+      generateKey.current ||= crypto.randomUUID();
+      const video = await customService.generateContentFactoryVideo(id, generateKey.current);
+      generateKey.current = null;
+      setStatusFilter('');
+      setMessage(`Ролик #${video.id} принят в очередь`);
       await loadAll();
       setOpenId(video.id);
     } catch (err) {
@@ -112,29 +156,28 @@ const CustomAutomationContentFactoryResultsPage = () => {
     }
   };
 
-  const releaseOwnCards = (cards) => {
-    cards.forEach((card) => {
-      if (card.preview) {
-        URL.revokeObjectURL(card.preview);
-      }
-    });
-  };
-
   const addOwnFiles = (fileList) => {
     const incoming = Array.from(fileList || []);
-    setOwnCards((current) => [
-      ...current,
-      ...incoming.map((file) => ({
-        id: `${file.name}-${file.size}-${file.lastModified}-${current.length}-${Math.random()}`,
+    if (ownCards.length + incoming.length > (ownKind === 'video' ? 1 : 10)) {
+      setError(ownKind === 'video' ? 'Загрузите один видеофайл' : 'В карусели может быть до 10 карточек');
+      return;
+    }
+    if (ownBytes + incoming.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_BYTES) {
+      setError('Суммарный размер файлов должен быть не больше 19 МБ');
+      return;
+    }
+    setError(null);
+    const added = incoming.map((file) => ({
+        id: crypto.randomUUID(),
         name: file.name,
         file,
         preview: URL.createObjectURL(file),
-      })),
-    ]);
+    }));
+    setOwnCards((current) => [...current, ...added]);
   };
 
   const moveOwnCard = (from, to) => {
-    if (from == null || to == null || from === to) {
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from === to || to < 0 || to >= ownCards.length) {
       return;
     }
     setOwnCards((current) => {
@@ -163,6 +206,10 @@ const CustomAutomationContentFactoryResultsPage = () => {
       setError('Напишите описание');
       return;
     }
+    if (!settings.sandbox_mode && ownKind === 'video' && ownPlatform === 'pinterest') {
+      setError('Для Pinterest выберите фото-карусель');
+      return;
+    }
     const body = new FormData();
     body.append('account_id', ownAccount);
     body.append('media_kind', ownKind);
@@ -173,12 +220,12 @@ const CustomAutomationContentFactoryResultsPage = () => {
     setError(null);
     setMessage(null);
     try {
-      const video = await customService.publishContentFactoryOwn(id, body);
-      setMessage(`Свой материал #${video.id}: ${CF_STATUS[video.status] || video.status}`);
-      setOwnCards((current) => {
-        releaseOwnCards(current);
-        return [];
-      });
+      uploadKey.current ||= crypto.randomUUID();
+      const video = await customService.publishContentFactoryOwn(id, body, uploadKey.current);
+      setStatusFilter('');
+      setMessage(`Материал #${video.id} принят в очередь`);
+      releaseOwnCards(ownCards);
+      setOwnCards([]);
       setOwnTitle('');
       setOwnCaption('');
       await loadAll();
@@ -190,11 +237,14 @@ const CustomAutomationContentFactoryResultsPage = () => {
     }
   };
 
-  const handleRetry = async (videoId) => {
+  const handleRetry = async (videoId, needsVerification) => {
+    if (needsVerification && !window.confirm('Проверьте историю на площадке. Повторить только если материал там отсутствует?')) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const video = await customService.retryContentFactoryVideo(id, videoId);
+      const video = await customService.retryContentFactoryVideo(id, videoId, needsVerification);
       setMessage(`Ролик #${video.id} снова в конвейере`);
       await loadAll();
       setOpenId(video.id);
@@ -216,6 +266,23 @@ const CustomAutomationContentFactoryResultsPage = () => {
       setError(err.message || 'Не удалось пропустить');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const toggleVideo = async (video) => {
+    if (openId === video.id) {
+      setOpenId(null);
+      return;
+    }
+    setOpenId(video.id);
+    if (!video.video_url && !video.extra?.slide_urls?.length) {
+      return;
+    }
+    try {
+      const latest = await customService.getContentFactoryVideo(id, video.id);
+      setVideos((current) => current.map((item) => item.id === latest.id ? latest : item));
+    } catch (err) {
+      setError(err.message || 'Не удалось обновить ссылки на файлы');
     }
   };
 
@@ -245,8 +312,8 @@ const CustomAutomationContentFactoryResultsPage = () => {
         </div>
       </div>
 
-      {message ? <p className="crm-flash">{message}</p> : null}
-      {error ? <p className="crm-flash crm-flash--error">{error}</p> : null}
+      {message ? <p role="status" className="crm-flash">{message}</p> : null}
+      {error ? <p role="alert" className="crm-flash crm-flash--error">{error}</p> : null}
 
       <form className="ubt-panel" onSubmit={handleOwnPublish}>
         <div className="ubt-panel-header">
@@ -264,7 +331,7 @@ const CustomAutomationContentFactoryResultsPage = () => {
               onChange={(event) => setOwnAccount(event.target.value)}
             >
               <option value="">Выберите аккаунт</option>
-              {accounts.map((account) => (
+              {accounts.filter((account) => account.is_enabled).map((account) => (
                 <option key={account.id} value={account.id}>
                   {account.platform} · {account.display_name || account.handle || account.id}
                   {account.proxy_ok ? '' : ' · нет прокси'}
@@ -279,10 +346,8 @@ const CustomAutomationContentFactoryResultsPage = () => {
               value={ownKind}
               onChange={(event) => {
                 setOwnKind(event.target.value);
-                setOwnCards((current) => {
-                  releaseOwnCards(current);
-                  return [];
-                });
+                releaseOwnCards(ownCards);
+                setOwnCards([]);
               }}
             >
               <option value="carousel">Фото-карусель</option>
@@ -310,6 +375,7 @@ const CustomAutomationContentFactoryResultsPage = () => {
               event.target.value = '';
             }}
           />
+          <small className="cf-muted">{ownKind === 'video' ? 'Один видеофайл' : 'От 2 до 10 фото'} · {(ownBytes / 1024 / 1024).toFixed(1)} из 19 МБ</small>
         </div>
         {ownCards.length ? (
           <div className="cf-cards">
@@ -334,19 +400,18 @@ const CustomAutomationContentFactoryResultsPage = () => {
                   <img className="cf-card-preview" src={card.preview} alt="" />
                 ) : null}
                 <span className="cf-card-name">{card.name}</span>
-                <button
-                  type="button"
-                  className="acc-btn acc-btn--ghost"
-                  onClick={() => setOwnCards((current) => {
-                    const found = current.find((item) => item.id === card.id);
-                    if (found) {
-                      releaseOwnCards([found]);
-                    }
-                    return current.filter((item) => item.id !== card.id);
-                  })}
-                >
-                  Убрать
-                </button>
+                <div className="cf-actions cf-card-actions">
+                  {ownKind === 'carousel' ? (
+                    <>
+                      <button type="button" className="acc-btn acc-btn--ghost" aria-label="Передвинуть кадр раньше" disabled={index === 0 || busy} onClick={() => moveOwnCard(index, index - 1)}>←</button>
+                      <button type="button" className="acc-btn acc-btn--ghost" aria-label="Передвинуть кадр позже" disabled={index === ownCards.length - 1 || busy} onClick={() => moveOwnCard(index, index + 1)}>→</button>
+                    </>
+                  ) : null}
+                  <button type="button" className="acc-btn acc-btn--ghost" disabled={busy} onClick={() => {
+                    releaseOwnCards([card]);
+                    setOwnCards((current) => current.filter((item) => item.id !== card.id));
+                  }}>Убрать</button>
+                </div>
               </div>
             ))}
           </div>
@@ -354,13 +419,13 @@ const CustomAutomationContentFactoryResultsPage = () => {
           <p className="cf-muted">Карточки можно перетащить. Первая уйдёт первой.</p>
         )}
         <div className="cf-actions">
-          <button type="submit" className="btn btn-black" disabled={busy}>Опубликовать</button>
+          <button type="submit" className="btn btn-black" disabled={busy || !ownAccount || !ownCards.length}>Поставить в очередь</button>
         </div>
       </form>
 
       <div className="ubt-panel">
         <FeatureToggle
-          title={settings.enabled ? 'Завод работает' : 'Завод выключен'}
+          title={settings.enabled ? 'Автоматическая генерация включена' : 'Автоматическая генерация на паузе'}
           description={
             settings.sandbox_mode
               ? 'Песочница: ролики собираются и уникализируются, в соцсети не уходят.'
@@ -410,7 +475,8 @@ const CustomAutomationContentFactoryResultsPage = () => {
       ) : null}
 
       <div className="ubt-kpi-grid">
-        <div className="ubt-kpi"><strong>{kpis.posted ?? 0}</strong><span>Выложено</span></div>
+        <div className="ubt-kpi"><strong>{kpis.posted ?? 0}</strong><span>Опубликовано</span></div>
+        <div className="ubt-kpi"><strong>{kpis.sandbox ?? 0}</strong><span>В песочнице</span></div>
         <div className="ubt-kpi"><strong>{kpis.in_flight ?? 0}</strong><span>В конвейере</span></div>
         <div className="ubt-kpi"><strong>{kpis.views ?? 0}</strong><span>Просмотры</span></div>
         <div className="ubt-kpi"><strong>{money(kpis.token_spend_usd)}</strong><span>Токены всего</span></div>
@@ -454,32 +520,25 @@ const CustomAutomationContentFactoryResultsPage = () => {
           <div className="cf-video-list">
             {videos.map((video) => {
               const open = openId === video.id;
+              const posts = video.posts || [];
+              const checking = video.extra?.worker_active || posts.some((post) => post.status === 'processing');
+              const needsVerification = posts.some((post) => post.status === 'sending' || post.uniqualization_applied?.verification_required);
+              const canRetry = ['failed', 'skipped', 'draft'].includes(video.status) || posts.some((post) => post.status === 'failed') || needsVerification;
               return (
-                <div
-                  key={video.id}
-                  className="cf-video-card"
-                  onClick={() => setOpenId(open ? null : video.id)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      setOpenId(open ? null : video.id);
-                    }
-                  }}
-                  role="button"
-                  tabIndex={0}
-                >
-                  <div className="ubt-panel-header">
-                    <div>
-                      <h3>{video.hook || video.idea || `Ролик #${video.id}`}</h3>
-                      <p>
+                <div key={video.id} className="cf-video-card">
+                  <button type="button" className="cf-video-toggle" aria-expanded={open} onClick={() => toggleVideo(video)}>
+                    <span>
+                      <strong>{video.hook || video.idea || `Ролик #${video.id}`}</strong>
+                      <span className="cf-muted">
                         {(video.extra?.media_kind === 'carousel' ? 'Карусель' : 'Видео')}
                         {video.extra?.soundtrack?.mode ? ` · звук: ${video.extra.soundtrack.mode}` : ''}
                         {' · '}{video.content_format} · {video.visual_style} · {video.duration_seconds}с · {video.aspect_ratio}
-                      </p>
-                    </div>
+                      </span>
+                    </span>
                     <span className={`cf-tag${video.status === 'failed' ? ' cf-tag--danger' : ['posted', 'sandbox'].includes(video.status) ? ' cf-tag--ok' : ''}`}>
                       {CF_STATUS[video.status] || video.status}
                     </span>
-                  </div>
+                  </button>
                   <div className="cf-meta">
                     <span>{formatWhen(video.created_at)}</span>
                     <span>{money(video.token_cost_usd)}</span>
@@ -495,7 +554,7 @@ const CustomAutomationContentFactoryResultsPage = () => {
                     ))}
                   </div>
                   {open ? (
-                    <div onClick={(event) => event.stopPropagation()}>
+                    <div>
                       <p className="cf-muted">Сценарий</p>
                       <pre className="cf-script">{video.script || '—'}</pre>
                       {(video.storyboard || []).length ? (
@@ -528,6 +587,13 @@ const CustomAutomationContentFactoryResultsPage = () => {
                         </>
                       ) : null}
                       {video.preview ? <p className="cf-muted">Это раскадровка, не готовый файл.</p> : null}
+                      {video.extra?.slide_urls?.length ? (
+                        <div className="cf-cards">
+                          {video.extra.slide_urls.map((url, index) => (
+                            <img key={url} className="cf-card-preview" src={url} alt={`Кадр ${index + 1}`} loading="lazy" />
+                          ))}
+                        </div>
+                      ) : null}
                       {video.video_url ? (
                         <div className="cf-player">
                           <video src={video.video_url} poster={video.thumbnail_url || undefined} controls playsInline />
@@ -550,16 +616,16 @@ const CustomAutomationContentFactoryResultsPage = () => {
                       {video.extra?.hold_reason && !video.last_error ? (
                         <p className="cf-muted">{video.extra.hold_reason}</p>
                       ) : null}
-                      {['failed', 'skipped'].includes(video.status) ? (
+                      {canRetry ? (
                         <div className="cf-actions">
-                          <button type="button" className="acc-btn acc-btn--ghost" disabled={busy} onClick={() => handleRetry(video.id)}>
-                            Повторить
+                          <button type="button" className="acc-btn acc-btn--ghost" disabled={busy || checking} onClick={() => handleRetry(video.id, needsVerification)}>
+                            {needsVerification ? 'Проверить и повторить' : 'Повторить'}
                           </button>
                         </div>
                       ) : null}
                       {['queued', 'ready', 'failed', 'rendering', 'posting'].includes(video.status) ? (
                         <div className="cf-actions">
-                          <button type="button" className="acc-btn acc-btn--ghost" disabled={busy} onClick={() => handleSkip(video.id)}>
+                          <button type="button" className="acc-btn acc-btn--ghost" disabled={busy || checking} onClick={() => handleSkip(video.id)}>
                             Пропустить
                           </button>
                         </div>

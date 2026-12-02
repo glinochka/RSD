@@ -251,3 +251,28 @@
     grid-template-columns: 1fr;
   }
 }
+.cf-video-toggle {
+  align-items: flex-start;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  font: inherit;
+  gap: 12px;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 0;
+  text-align: left;
+  width: 100%;
+}
+
+.cf-video-toggle strong,
+.cf-video-toggle .cf-muted {
+  display: block;
+}
+
+.cf-card-actions {
+  flex-wrap: wrap;
+  gap: 4px;
+}

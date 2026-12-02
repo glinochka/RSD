@@ -1,4 +1,6 @@
 """Custom AI content factory: settings, accounts, pipeline, anti-fraud."""
+from urllib.parse import parse_qs, urlencode, urlsplit
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -68,6 +70,19 @@ async def client_token(client: AsyncClient, test_session: AsyncSession, custom_a
 
 def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+async def _finish_factory_video(session, video, settings):
+    from app.services.custom.content_factory_pipeline import _process_next_video
+
+    for _ in range(16):
+        previous = video.status
+        await _process_next_video(session, video.custom_automation_id, settings)
+        if video.status not in {"queued", "rendering", "uniqualizing", "ready", "posting"}:
+            return
+        if previous in {"ready", "posting"} and video.status == "ready":
+            return
+    pytest.fail(f"Video {video.id} did not finish after 16 ticks: {video.status}")
 
 
 def test_hook_and_uniqualization():
@@ -164,7 +179,12 @@ async def test_account_connect_and_generate_sandbox(
     client: AsyncClient,
     custom_automation: CustomAutomation,
     client_token: str,
+    monkeypatch,
 ):
+    from datetime import timedelta
+    from app.services.custom import content_factory_pipeline as pipeline
+
+    monkeypatch.setattr(pipeline, "PASS_COOLDOWN", timedelta(0))
     automation_id = custom_automation.id
     prepared = await client.put(
         f"/api/custom/automations/{automation_id}/content-factory/settings",
@@ -198,12 +218,21 @@ async def test_account_connect_and_generate_sandbox(
     assert account["status"] == "warming"
     assert account["warmup"]["complete"] is False
 
+    headers = {**_auth(client_token), "Idempotency-Key": "generate-e2e"}
     generated = await client.post(
         f"/api/custom/automations/{automation_id}/content-factory/generate",
-        headers=_auth(client_token),
+        headers=headers,
     )
-    assert generated.status_code == 200, generated.text
-    video = generated.json()
+    assert generated.status_code == 202, generated.text
+    assert generated.json()["status"] == "queued"
+    video_id = generated.json()["id"]
+    replay = await client.post(f"/api/custom/automations/{automation_id}/content-factory/generate", headers=headers)
+    assert replay.json()["id"] == video_id
+    for _ in range(4):
+        ticked = await client.post(f"/api/custom/automations/{automation_id}/content-factory/run", headers=headers)
+        assert ticked.status_code == 202, ticked.text
+    detail = await client.get(f"/api/custom/automations/{automation_id}/content-factory/videos/{video_id}", headers=headers)
+    video = detail.json()
     assert video["hook"]
     assert hook_is_strong(video["hook"]) or len(video["hook"]) > 12
     assert video["script"]
@@ -223,7 +252,7 @@ async def test_account_connect_and_generate_sandbox(
     )
     assert dashboard.status_code == 200
     kpis = dashboard.json()["kpis"]
-    assert kpis["in_flight"] + kpis["posted"] >= 1
+    assert kpis["in_flight"] + kpis["posted"] + kpis["sandbox"] >= 1
     assert kpis["accounts_total"] == 1
 
 
@@ -262,6 +291,11 @@ async def test_live_posting_waits_for_warmup(
         credentials={"access_token": "tok"},
     )
     video = await generate_now(test_session, custom_automation.id)
+    await _finish_factory_video(test_session, video, settings)
+    assert video.status == "draft"
+    video.video_url = f"/media/content_factory/{custom_automation.id}/{video.id}/master.mp4"
+    video.status = "ready"
+    await _finish_factory_video(test_session, video, settings)
     await test_session.commit()
     from sqlalchemy import select
     from app.alembic.models import CustomContentFactoryPost
@@ -302,7 +336,7 @@ async def test_retry_and_skip_video(
         f"/api/custom/automations/{automation_id}/content-factory/generate",
         headers=_auth(client_token),
     )
-    assert generated.status_code == 200, generated.text
+    assert generated.status_code == 202, generated.text
     video_id = generated.json()["id"]
     skipped = await client.post(
         f"/api/custom/automations/{automation_id}/content-factory/videos/{video_id}/skip",
@@ -316,6 +350,262 @@ async def test_retry_and_skip_video(
     )
     assert retried.status_code == 200
     assert retried.json()["status"] in {"queued", "rendering", "uniqualizing", "ready", "posted", "sandbox"}
+
+
+async def test_upload_queue_and_signed_carousel_preview(client, custom_automation, client_token, tmp_path, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "MEDIA_ROOT", str(tmp_path))
+    base = f"/api/custom/automations/{custom_automation.id}/content-factory"
+    headers = {**_auth(client_token), "Idempotency-Key": "upload-e2e"}
+    linked = await client.post(f"{base}/accounts", headers=headers, json={
+        "platform": "instagram", "display_name": "Demo", "external_id": "123",
+        "credentials": {"access_token": "fixture", "ig_user_id": "123"},
+    })
+    assert linked.status_code == 201, linked.text
+    account_id = linked.json()["id"]
+    frames = [b"\x89PNG\r\n\x1a\nFIRST", b"\x89PNG\r\n\x1a\nSECOND"]
+    form = {"account_id": str(account_id), "title": "Карусель", "media_kind": "carousel"}
+    files = [("files", (f"frame-{i}.png", data, "image/png")) for i, data in enumerate(frames)]
+    queued = await client.post(f"{base}/manual", headers=headers, data=form, files=files)
+    assert queued.status_code == 202, queued.text
+    video = queued.json()
+    assert video["status"] == "ready" and video["posts"] == []
+    replay = await client.post(f"{base}/manual", headers=headers, data=form, files=files)
+    assert replay.json()["id"] == video["id"]
+    for url, actual in zip(video["extra"]["slide_urls"], frames, strict=True):
+        parsed = urlsplit(url)
+        preview = await client.get(f"{parsed.path}?{parsed.query}")
+        assert preview.status_code == 200 and preview.content == actual
+        assert preview.headers["cache-control"] == "private, no-store"
+        assert (await client.get(parsed.path)).status_code == 404
+        assert (await client.get(f"{parsed.path}?{parsed.query}x")).status_code == 404
+    assert (await client.post(f"{base}/run", headers=headers)).status_code == 202
+    detail = await client.get(f"{base}/videos/{video['id']}", headers=headers)
+    assert detail.json()["status"] == "sandbox"
+
+
+async def test_youtube_reconnect_keeps_account_and_rejects_another_channel(client, custom_automation, client_token, monkeypatch):
+    from types import SimpleNamespace
+    from app.router_custom import content_factory_router as router
+
+    channel = {"id": "fixture-original"}
+
+    async def handshake(*args, **kwargs):
+        return SimpleNamespace(id=123)
+
+    async def exchange(**kwargs):
+        return {"access_token": "fake-renewed", "refresh_token": "fake-refresh"}
+
+    async def health_check(**kwargs):
+        return {"ok": True, "external_id": channel["id"], "details": {"title": "Подтверждённый канал"}}
+
+    monkeypatch.setattr(router, "oauth_configured", lambda: True)
+    monkeypatch.setattr(router, "youtube_oauth_url", lambda *, state, redirect_uri: f"https://login.invalid/?{urlencode({'state': state})}")
+    monkeypatch.setattr(router, "handshake_proxy", handshake)
+    monkeypatch.setattr(router, "httpx_proxy_url", lambda proxy: "http://proxy.invalid:8080")
+    monkeypatch.setattr(router, "youtube_exchange_code", exchange)
+    monkeypatch.setattr(router, "get_youtube_client", lambda: SimpleNamespace(health_check=health_check))
+
+    base = f"/api/custom/automations/{custom_automation.id}/content-factory"
+    headers = _auth(client_token)
+    connected = await client.post(f"{base}/accounts", headers=headers, json={
+        "platform": "youtube", "display_name": "Канал", "external_id": channel["id"],
+        "credentials": {"refresh_token": "fake-original"},
+    })
+    assert connected.status_code == 201, connected.text
+    account_id = connected.json()["id"]
+
+    async def reconnect():
+        start = await client.post(f"{base}/accounts/youtube/oauth-start?account_id={account_id}", headers=headers, json={})
+        assert start.status_code == 200, start.text
+        state = parse_qs(urlsplit(start.json()["auth_url"]).query)["state"][0]
+        reply = await client.get("/api/custom/content-factory/youtube/callback", params={"state": state, "code": "fake"})
+        assert reply.status_code == 307, reply.text
+        return parse_qs(urlsplit(reply.headers["location"]).query)
+
+    assert await reconnect() == {"youtube": ["connected"], "account_id": [str(account_id)]}
+    channel["id"] = "fixture-different"
+    assert await reconnect() == {"youtube": ["channel_mismatch"]}
+    accounts = (await client.get(f"{base}/accounts", headers=headers)).json()["items"]
+    assert [(account["id"], account["external_id"]) for account in accounts] == [(account_id, "fixture-original")]
+
+
+async def test_lost_publish_response_requires_confirmation(test_session, custom_automation, monkeypatch, tmp_path):
+    from app.config import settings as app_settings
+    from app.services.custom.content_factory_antifraud import now_utc
+    from app.services.custom.content_factory_pipeline import _process_next_video, publish_own_material
+    from app.services.custom.content_factory_service import connect_account, get_or_create_settings, get_video, retry_video
+
+    monkeypatch.setattr(app_settings, "MEDIA_ROOT", str(tmp_path))
+
+    async def proxy(*args):
+        return "http://proxy.invalid:8080"
+
+    calls = []
+
+    async def dispatch(**kwargs):
+        calls.append(kwargs)
+        raise TimeoutError("mocked response timeout")
+
+    monkeypatch.setattr("app.services.custom.content_factory_pipeline.proxy_url_for_account", proxy)
+    monkeypatch.setattr("app.services.custom.content_factory_pipeline.publish_to_platform", dispatch)
+    settings = await get_or_create_settings(test_session, custom_automation.id)
+    settings.sandbox_mode = False
+    account = await connect_account(test_session, automation_id=custom_automation.id, platform="instagram", display_name="Demo",
+                                    handle="", external_id="123", credentials={"access_token": "fixture"}, verify=False)
+    account.warmup_completed_at = now_utc()
+    account.status = "ready"
+    video = await publish_own_material(
+        test_session, automation_id=custom_automation.id, account_id=account.id, title="Видео", caption="",
+        media_kind="video", files=[("demo.mp4", b"\x00\x00\x00\x18ftyp" + b"test")],
+    )
+    await _process_next_video(test_session, custom_automation.id, settings)
+    video = await get_video(test_session, custom_automation.id, video.id)
+    assert video.status == "failed"
+    assert video.posts[0].uniqualization_applied["verification_required"] is True
+    assert account.posts_today == 1
+    await _process_next_video(test_session, custom_automation.id, settings)
+    assert len(calls) == 1
+    with pytest.raises(ValueError, match="подтвердите"):
+        await retry_video(test_session, custom_automation.id, video.id)
+    await retry_video(test_session, custom_automation.id, video.id, confirm_unpublished=True)
+    assert (video.status, video.posts[0].status, account.posts_today) == ("ready", "pending", 0)
+
+
+async def test_factory_queue_skips_future_publication(test_session, custom_automation, monkeypatch):
+    from datetime import timedelta
+    from app.alembic.models import CustomContentFactoryVideo
+    from app.services.custom.content_factory_antifraud import now_utc
+    from app.services.custom.content_factory_pipeline import _process_next_video
+    from app.services.custom.content_factory_service import get_or_create_settings
+
+    settings = await get_or_create_settings(test_session, custom_automation.id)
+    settings.sandbox_mode = False
+    settings.posting_window_start, settings.posting_window_end = "00:00", "23:59"
+    later = CustomContentFactoryVideo(custom_automation_id=custom_automation.id, status="ready", scheduled_for=now_utc() + timedelta(hours=1), extra={"sandbox": False})
+    next_up = CustomContentFactoryVideo(custom_automation_id=custom_automation.id, status="posting", scheduled_for=now_utc() + timedelta(hours=2), extra={"manual": True, "sandbox": True})
+    test_session.add_all([later, next_up])
+    await test_session.flush()
+
+    async def advance(session, video, settings):
+        video.status = "sandbox"
+
+    monkeypatch.setattr("app.services.custom.content_factory_pipeline._advance_video", advance)
+    progressed = await _process_next_video(test_session, custom_automation.id, settings)
+    assert progressed.id == next_up.id
+    assert later.status == "ready" and later.extra["publish_scan_after"]
+
+
+async def test_processing_timeout_uses_first_submission(test_session, custom_automation, monkeypatch, tmp_path):
+    from datetime import timedelta
+    from app.config import settings as app_settings
+    from app.services.custom import content_factory_pipeline as pipeline
+    from app.services.custom.content_factory_service import connect_account, get_or_create_settings, get_video
+
+    monkeypatch.setattr(app_settings, "MEDIA_ROOT", str(tmp_path))
+    clock = [pipeline.now_utc()]
+    monkeypatch.setattr(pipeline, "now_utc", lambda: clock[0])
+    polls = []
+
+    async def dispatch(**kwargs):
+        polls.append(kwargs)
+        return {"status": "processing", "external_id": "fixture-container", "publisher_state": {"ig_container_id": "fixture-container"}}
+
+    async def proxy(*args):
+        return "http://proxy.invalid:8080"
+
+    monkeypatch.setattr(pipeline, "publish_to_platform", dispatch)
+    monkeypatch.setattr(pipeline, "proxy_url_for_account", proxy)
+    settings = await get_or_create_settings(test_session, custom_automation.id)
+    settings.sandbox_mode = False
+    account = await connect_account(test_session, automation_id=custom_automation.id, platform="instagram", display_name="Demo",
+                                    handle="", external_id="345", credentials={"access_token": "fixture"}, verify=False)
+    account.warmup_completed_at = clock[0]
+    account.status = "ready"
+    video = await pipeline.publish_own_material(
+        test_session, automation_id=custom_automation.id, account_id=account.id, title="Видео", caption="",
+        media_kind="video", files=[("demo.mp4", b"\x00\x00\x00\x18ftyp" + b"test")],
+    )
+    await pipeline._process_next_video(test_session, custom_automation.id, settings)
+    video = await get_video(test_session, custom_automation.id, video.id)
+    first = video.posts[0].uniqualization_applied["processing_since"]
+    clock[0] += timedelta(hours=1)
+    account.status = "restricted"
+    await pipeline._process_next_video(test_session, custom_automation.id, settings)
+    assert len(polls) == 1
+    assert video.posts[0].status == "processing"
+    account.status = "ready"
+    clock[0] += timedelta(hours=4)
+    await pipeline._process_next_video(test_session, custom_automation.id, settings)
+    assert len(polls) == 2
+    assert video.posts[0].uniqualization_applied["processing_since"] == first
+    clock[0] += timedelta(hours=2)
+    await pipeline._process_next_video(test_session, custom_automation.id, settings)
+    assert len(polls) == 2
+    assert video.status == "failed"
+    assert video.posts[0].uniqualization_applied["verification_required"] is True
+
+
+async def test_factory_pass_uses_one_shared_lease(custom_automation, mock_db_session, monkeypatch):
+    import asyncio
+    from app.services.custom import content_factory_pipeline as pipeline
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_in_tick(session, automation_id):
+        entered.set()
+        await release.wait()
+        return {"automation": automation_id}
+
+    monkeypatch.setattr(pipeline, "tick", wait_in_tick)
+    active = asyncio.create_task(pipeline.run_content_factory_pass(custom_automation.id))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        assert await pipeline.run_content_factory_pass(custom_automation.id) == {"skipped": "busy"}
+    finally:
+        release.set()
+        assert await active == {"automation": custom_automation.id}
+    assert await pipeline.run_content_factory_pass(custom_automation.id) == {"skipped": "busy"}
+
+
+async def test_factory_legacy_draft_requires_recorded_live_intent():
+    from types import SimpleNamespace
+    from app.services.custom import content_factory_pipeline as pipeline
+
+    legacy = SimpleNamespace(extra={})
+    assert pipeline._video_sandbox_mode(legacy, []) is True
+    assert pipeline._video_sandbox_mode(legacy, [SimpleNamespace(status="sandbox")]) is True
+    assert pipeline._video_sandbox_mode(legacy, [SimpleNamespace(status="processing")]) is False
+
+
+async def test_missing_analytics_does_not_starve_other_posts(test_session, custom_automation, monkeypatch):
+    from app.alembic.models import CustomContentFactoryPost, CustomContentFactoryVideo
+    from app.services.custom import content_factory_pipeline as pipeline
+    from app.services.custom.content_factory_service import connect_account
+
+    account = await connect_account(test_session, automation_id=custom_automation.id, platform="youtube", display_name="Demo",
+                                    handle="", external_id="yt1", credentials={"access_token": "fixture"}, verify=False)
+    video = CustomContentFactoryVideo(custom_automation_id=custom_automation.id, status="posted", scheduled_for=pipeline.now_utc())
+    test_session.add(video)
+    await test_session.flush()
+    for index in range(5):
+        test_session.add(CustomContentFactoryPost(video_id=video.id, account_id=account.id, platform="youtube", status="posted", external_id=str(index)))
+    await test_session.commit()
+    attempted = []
+
+    async def stats(**kwargs):
+        attempted.append(kwargs["external_id"])
+        return None
+
+    async def proxy(*args):
+        return "http://proxy.invalid:8080"
+
+    monkeypatch.setattr(pipeline, "fetch_post_analytics", stats)
+    monkeypatch.setattr(pipeline, "proxy_url_for_account", proxy)
+    await pipeline._sync_analytics(test_session, custom_automation.id)
+    await pipeline._sync_analytics(test_session, custom_automation.id)
+    assert len(attempted) == 5 and set(attempted) == {"0", "1", "2", "3", "4"}
 
 
 def test_plan_clip_durations_covers_brief():
@@ -404,6 +694,7 @@ async def test_multi_clip_kling_stitches_master(
         credentials={"refresh_token": "refresh-demo", "access_token": "access-demo"},
     )
     video = await generate_now(test_session, custom_automation.id)
+    await _finish_factory_video(test_session, video, settings)
     await test_session.commit()
 
     assert video.status == "sandbox"
@@ -624,6 +915,7 @@ async def test_grok_bot_carousel_reaches_sandbox(
         credentials={"access_token": "tok", "ig_user_id": "1789"},
     )
     video = await generate_now(test_session, custom_automation.id)
+    await _finish_factory_video(test_session, video, settings)
     await test_session.commit()
     await test_session.refresh(settings)
 
@@ -1334,6 +1626,7 @@ async def test_manual_carousel_keeps_card_order_and_skips_platform_without_proxy
         ],
     )
     assert calls == []
+    await _finish_factory_video(test_session, held, settings)
     assert (held.extra or {}).get("slide_names") == ["slide-00.png", "slide-01.png", "slide-02.png"]
     post = await test_session.scalar(
         select(CustomContentFactoryPost).where(CustomContentFactoryPost.video_id == held.id)
@@ -1360,8 +1653,9 @@ async def test_manual_carousel_keeps_card_order_and_skips_platform_without_proxy
             ("third.png", b"\x89PNG\r\n\x1a\n3"),
         ],
     )
+    await _finish_factory_video(test_session, posted, settings)
     assert len(calls) == 1
-    assert [item.rsplit("/", 1)[-1] for item in calls[0]] == ["slide-00.png", "slide-01.png", "slide-02.png"]
+    assert [urlsplit(item).path.rsplit("/", 1)[-1] for item in calls[0]] == ["slide-00.png", "slide-01.png", "slide-02.png"]
     assert (posted.extra or {}).get("slide_names") == ["slide-00.png", "slide-01.png", "slide-02.png"]
     assert posted.status == "posted"
 
@@ -1491,6 +1785,7 @@ async def test_manual_retry_outside_window_reaches_publisher_without_skipping_da
         files=slides,
     )
     assert calls == []
+    await _finish_factory_video(test_session, held, settings)
     assert held.status == "ready"
     assert (held.extra or {}).get("hold_reason") != "Вне окна публикаций"
     first_post = await test_session.scalar(
@@ -1499,6 +1794,7 @@ async def test_manual_retry_outside_window_reaches_publisher_without_skipping_da
     assert first_post.hold_reason == "Нет прокси"
 
     proxy_box["url"] = "socks5://10.9.0.9:1080"
+    held.extra = {key: value for key, value in held.extra.items() if key != "publish_scan_after"}
     retried = await _process_next_video(test_session, custom_automation.id, settings)
     assert retried is not None
     assert retried.id == held.id
@@ -1516,6 +1812,7 @@ async def test_manual_retry_outside_window_reaches_publisher_without_skipping_da
         media_kind="carousel",
         files=slides,
     )
+    await _finish_factory_video(test_session, again, settings)
     assert len(calls) == 2
     assert again.status == "posted"
 
@@ -1529,11 +1826,13 @@ async def test_manual_retry_outside_window_reaches_publisher_without_skipping_da
         media_kind="carousel",
         files=slides,
     )
+    await _finish_factory_video(test_session, capped, settings)
     assert len(calls) == 2
     capped_post = await test_session.scalar(
         select(CustomContentFactoryPost).where(CustomContentFactoryPost.video_id == capped.id)
     )
     assert capped_post.hold_reason == "Дневной лимит постов исчерпан"
+    capped.extra = {key: value for key, value in capped.extra.items() if key != "publish_scan_after"}
     ticked = await _process_next_video(test_session, custom_automation.id, settings)
     assert ticked is not None
     assert ticked.id == capped.id

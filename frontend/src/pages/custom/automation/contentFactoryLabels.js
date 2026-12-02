@@ -93,6 +93,8 @@ export const CF_VIDEO_MODELS = [
 
 export const CF_STATUS = {
   queued: 'В очереди',
+  draft: 'Раскадровка',
+  sending: 'Отправляется',
   ideating: 'Идея',
   scripting: 'Сценарий',
   rendering: 'Генерация',
@@ -157,6 +159,7 @@ export const CF_VIDEO_FILTERS = [
   { id: 'sandbox', label: 'Песочница' },
   { id: 'failed', label: 'Ошибки' },
   { id: 'skipped', label: 'Пропущены' },
+  { id: 'draft', label: 'Раскадровки' },
 ];
 
 export const CF_CREDENTIAL_FIELDS = {

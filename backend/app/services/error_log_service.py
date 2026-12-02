@@ -21,7 +21,7 @@ logger = getLogger(__name__)
 _MAX_MESSAGE_LEN = 8000
 _MAX_TRACEBACK_LEN = 32000
 _MAX_SCENARIO_LEN = 512
-_SKIP_PATH_PREFIXES = ("/api/admin/logs",)
+_SKIP_PATH_PREFIXES = ("/api/admin/logs", "/media/content_factory/", "/api/custom/content-factory/media/")
 
 
 def _truncate(value: str | None, limit: int) -> str | None:

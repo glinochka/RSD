@@ -1,13 +1,15 @@
 """AI content factory routes for /custom automations."""
 import hashlib
+import hmac
 import json
 import time
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, RedirectResponse
+from sqlalchemy import select
 
 from .dependencies import get_current_custom_automation
 from .schemas import (
@@ -18,13 +20,12 @@ from .schemas import (
     ContentFactoryYoutubeOauthStartRequest,
 )
 from ..alembic.database import async_session_maker
-from ..alembic.models import CustomAutomation, CustomProxy
+from ..alembic.models import CustomAutomation, CustomContentFactoryAccount, CustomProxy
 from ..config import settings as app_settings
 from ..services.custom.content_factory_antifraud import factory_return_url
-from ..services.custom.content_factory_media import factory_grok_bot_id
-from ..services.custom.content_factory_pipeline import generate_now, publish_own_material, tick
+from ..services.custom.content_factory_media import factory_grok_bot_id, factory_media_file, factory_media_signature
+from ..services.custom.content_factory_pipeline import FACTORY_UPLOAD_LIMIT, generate_now, publish_own_material, run_content_factory_pass
 from ..services.custom.content_factory_proxy import (
-    ensure_factory_proxy,
     handshake_proxy,
     httpx_proxy_url,
 )
@@ -80,6 +81,19 @@ def _consume_oauth_state(state: str, exp: float | None) -> None:
 router = APIRouter()
 
 
+@router.api_route("/content-factory/media/{automation_id}/{video_id}/{name}", methods=["GET", "HEAD"])
+async def get_signed_content_factory_media(
+    automation_id: int, video_id: int, name: str, expires: int = 0, signature: str = "",
+):
+    expected = factory_media_signature(automation_id, video_id, name, expires)
+    if expires <= time.time() or not hmac.compare_digest(expected.encode(), signature.encode()):
+        raise HTTPException(status_code=404, detail="Файл недоступен")
+    path = factory_media_file(automation_id, video_id, name)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Файл недоступен")
+    return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
 @router.get("/automations/{automation_id}/content-factory")
 async def get_content_factory(
     automation_id: int,
@@ -109,7 +123,7 @@ async def update_content_factory_settings(
     automation: CustomAutomation = Depends(get_current_custom_automation),
 ):
     async with async_session_maker() as session:
-        db_automation = await session.get(CustomAutomation, automation.id)
+        db_automation = await session.get(CustomAutomation, automation.id, with_for_update=True)
         row = await get_or_create_settings(session, automation.id)
         apply_settings_update(row, payload.model_dump(exclude_unset=True))
         if db_automation is not None:
@@ -176,7 +190,13 @@ async def get_content_factory_accounts(
         settings = await get_or_create_settings(session, automation.id)
         accounts = await list_accounts(session, automation.id)
         events_map = await recent_warmup_events_map(session, [item.id for item in accounts])
-        proxies = {item.id: await ensure_factory_proxy(session, item) for item in accounts}
+        proxy_ids = {item.proxy_id for item in accounts if item.proxy_id}
+        proxies = {}
+        if proxy_ids:
+            rows = await session.scalars(select(CustomProxy).where(
+                CustomProxy.id.in_(proxy_ids), CustomProxy.custom_automation_id == automation.id, CustomProxy.is_active.is_(True),
+            ))
+            proxies = {row.id: row for row in rows}
         await session.commit()
         return {
             "items": [
@@ -184,7 +204,7 @@ async def get_content_factory_accounts(
                     item,
                     settings,
                     warmup_events=events_map.get(item.id) or [],
-                    proxy=proxies.get(item.id),
+                    proxy=proxies.get(item.proxy_id),
                 )
                 for item in accounts
             ],
@@ -279,6 +299,10 @@ async def start_youtube_oauth(
         "exp": (datetime.now(timezone.utc) + timedelta(minutes=20)).timestamp(),
     }
     if account_id:
+        async with async_session_maker() as session:
+            account = await session.get(CustomContentFactoryAccount, account_id)
+            if not account or account.custom_automation_id != automation.id or account.platform != "youtube":
+                raise HTTPException(status_code=404, detail="Канал YouTube не найден")
         state_payload["account_id"] = int(account_id)
     state = encrypt_token(json.dumps(state_payload, ensure_ascii=False))
     redirect_uri = (app_settings.YOUTUBE_OAUTH_REDIRECT_URI or "").strip() or None
@@ -327,6 +351,9 @@ async def youtube_oauth_callback(
         except (TypeError, ValueError):
             known_account_id = -1
     async with async_session_maker() as session:
+        automation = await session.get(CustomAutomation, automation_id)
+        if automation is None or automation.status == "archived":
+            raise HTTPException(status_code=404, detail="Автоматизация не найдена")
         proxy = await handshake_proxy(session, automation_id, account_id=known_account_id)
         proxy_url = httpx_proxy_url(proxy)
         if proxy is None or not proxy_url:
@@ -358,23 +385,31 @@ async def youtube_oauth_callback(
         except Exception:
             logger.info("YouTube health_check after OAuth failed")
             link_error = "YouTube не подтвердил канал через прокси аккаунта."
-        account = await connect_account(
-            session,
-            automation_id=automation_id,
-            platform="youtube",
-            display_name=display_name,
-            handle="",
-            external_id=external_id,
-            credentials={
-                "access_token": str(tokens.get("access_token") or ""),
-                "refresh_token": str(tokens.get("refresh_token") or ""),
-                "expires_at": str(tokens.get("expires_at") or ""),
-                "token_type": str(tokens.get("token_type") or "Bearer"),
-            },
-            preferred_proxy_id=proxy.id,
-            verify=False,
-            link_error=link_error,
-        )
+        if not external_id:
+            await session.rollback()
+            return RedirectResponse(f"{return_url}{sep}youtube=channel_unverified")
+        try:
+            account = await connect_account(
+                session,
+                automation_id=automation_id,
+                platform="youtube",
+                display_name=display_name,
+                handle="",
+                external_id=external_id,
+                credentials={
+                    "access_token": str(tokens.get("access_token") or ""),
+                    "refresh_token": str(tokens.get("refresh_token") or ""),
+                    "expires_at": str(tokens.get("expires_at") or ""),
+                    "token_type": str(tokens.get("token_type") or "Bearer"),
+                },
+                preferred_proxy_id=proxy.id,
+                verify=False,
+                link_error=link_error,
+                expected_account_id=known_account_id,
+            )
+        except ValueError:
+            await session.rollback()
+            return RedirectResponse(f"{return_url}{sep}youtube=channel_mismatch")
         await session.commit()
         account_id = account.id
     return_url = factory_return_url(
@@ -386,7 +421,7 @@ async def youtube_oauth_callback(
     return RedirectResponse(f"{return_url}{sep}youtube=connected&account_id={account_id}")
 
 
-@router.post("/automations/{automation_id}/content-factory/manual")
+@router.post("/automations/{automation_id}/content-factory/manual", status_code=status.HTTP_202_ACCEPTED)
 async def publish_content_factory_manual(
     automation_id: int,
     account_id: int = Form(...),
@@ -395,14 +430,15 @@ async def publish_content_factory_manual(
     media_kind: str = Form("carousel"),
     files: list[UploadFile] = File(...),
     automation: CustomAutomation = Depends(get_current_custom_automation),
+    request_key: str | None = Header(None, alias="Idempotency-Key", min_length=1, max_length=100),
 ):
     blobs: list[tuple[str, bytes]] = []
     total = 0
     for upload in files:
-        raw = await upload.read()
+        raw = await upload.read(FACTORY_UPLOAD_LIMIT - total + 1)
         total += len(raw)
-        if total > 80 * 1024 * 1024:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Файл слишком большой")
+        if total > FACTORY_UPLOAD_LIMIT:
+            raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Материалы должны занимать не более 19 МБ")
         blobs.append((upload.filename or "file", raw))
     async with async_session_maker() as session:
         try:
@@ -414,11 +450,12 @@ async def publish_content_factory_manual(
                 caption=caption,
                 media_kind=media_kind,
                 files=blobs,
+                request_key=request_key,
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         await session.commit()
-        await session.refresh(video)
+        video = await get_video(session, automation.id, video.id)
         return serialize_video(video)
 
 
@@ -486,10 +523,11 @@ async def retry_content_factory_video(
     automation_id: int,
     video_id: int,
     automation: CustomAutomation = Depends(get_current_custom_automation),
+    confirm_unpublished: bool = Query(False),
 ):
     async with async_session_maker() as session:
         try:
-            video = await retry_video(session, automation.id, video_id)
+            video = await retry_video(session, automation.id, video_id, confirm_unpublished=confirm_unpublished)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         await session.commit()
@@ -512,14 +550,15 @@ async def skip_content_factory_video(
         return serialize_video(video)
 
 
-@router.post("/automations/{automation_id}/content-factory/generate")
+@router.post("/automations/{automation_id}/content-factory/generate", status_code=status.HTTP_202_ACCEPTED)
 async def generate_content_factory_video(
     automation_id: int,
     automation: CustomAutomation = Depends(get_current_custom_automation),
+    request_key: str | None = Header(None, alias="Idempotency-Key", min_length=1, max_length=100),
 ):
     async with async_session_maker() as session:
         try:
-            video = await generate_now(session, automation.id)
+            video = await generate_now(session, automation.id, request_key=request_key)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         await session.commit()
@@ -527,12 +566,13 @@ async def generate_content_factory_video(
         return serialize_video(video)
 
 
-@router.post("/automations/{automation_id}/content-factory/run")
+@router.post("/automations/{automation_id}/content-factory/run", status_code=status.HTTP_202_ACCEPTED)
 async def run_content_factory_tick(
     automation_id: int,
+    background: BackgroundTasks,
     automation: CustomAutomation = Depends(get_current_custom_automation),
 ):
-    async with async_session_maker() as session:
-        result = await tick(session, automation.id)
-        await session.commit()
-        return {"ok": True, **result}
+    if automation.status == "archived":
+        raise HTTPException(status_code=409, detail="Автоматизация в архиве")
+    background.add_task(run_content_factory_pass, automation.id)
+    return {"ok": True, "status": "accepted"}

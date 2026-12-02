@@ -21,7 +21,7 @@ _PUBLIC_CORS_PREFIXES = (
 _ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 _ALLOWED_HEADERS = (
     "Authorization, Content-Type, Accept, Origin, X-Requested-With, "
-    "X-Internal-API-Key, X-Internal-Timestamp, X-Internal-Signature, X-Agent-API-Key"
+    "X-Internal-API-Key, X-Internal-Timestamp, X-Internal-Signature, X-Agent-API-Key, Idempotency-Key"
 )
 
 

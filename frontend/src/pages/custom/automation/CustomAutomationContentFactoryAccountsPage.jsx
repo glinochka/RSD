@@ -43,11 +43,15 @@ const CustomAutomationContentFactoryAccountsPage = () => {
 
   useEffect(() => {
     const youtube = searchParams.get('youtube');
-    if (youtube !== 'connected' && youtube !== 'no_proxy') {
+    if (!['connected', 'no_proxy', 'channel_unverified', 'channel_mismatch'].includes(youtube)) {
       return;
     }
     if (youtube === 'connected') {
-      setMessage('YouTube подключён и поставлен на прогрев');
+      setMessage('Канал YouTube подключён');
+    } else if (youtube === 'channel_unverified') {
+      setError('YouTube не подтвердил канал. Повторите подключение позднее.');
+    } else if (youtube === 'channel_mismatch') {
+      setError('Выбран другой канал YouTube. Повторите подключение с нужным каналом.');
     } else {
       setError('Нет свободного прокси. Запрос к YouTube не отправлялся.');
     }
@@ -59,11 +63,12 @@ const CustomAutomationContentFactoryAccountsPage = () => {
 
   const credentialsFor = () => {
     const credentials = {};
-    if (form.access_token.trim()) credentials.access_token = form.access_token.trim();
-    if (form.refresh_token.trim()) credentials.refresh_token = form.refresh_token.trim();
-    if (form.ig_user_id.trim()) credentials.ig_user_id = form.ig_user_id.trim();
-    if (form.board_id.trim()) credentials.board_id = form.board_id.trim();
-    if (form.group_id.trim()) credentials.group_id = form.group_id.trim();
+    for (const name of ['access_token', 'refresh_token', 'ig_user_id', 'board_id', 'group_id']) {
+      const value = form[name].trim();
+      if (value) {
+        credentials[name] = value;
+      }
+    }
     return credentials;
   };
 
@@ -112,12 +117,12 @@ const CustomAutomationContentFactoryAccountsPage = () => {
     }
   };
 
-  const handleYoutubeOauth = async () => {
+  const handleYoutubeOauth = async (accountId) => {
     setBusy(true);
     setError(null);
     try {
       const returnUrl = `${window.location.origin}${NAVIGATION_ROUTES.CUSTOM_AUTOMATION_CONTENT_FACTORY_ACCOUNTS(id)}`;
-      const data = await customService.startContentFactoryYoutubeOauth(id, returnUrl);
+      const data = await customService.startContentFactoryYoutubeOauth(id, returnUrl, accountId);
       if (data.auth_url) {
         window.location.assign(data.auth_url);
         return;
@@ -289,7 +294,7 @@ const CustomAutomationContentFactoryAccountsPage = () => {
         <div className="cf-actions">
           <button type="submit" className="btn btn-black" disabled={busy}>Подключить</button>
           {form.platform === 'youtube' && oauthReady ? (
-            <button type="button" className="btn btn-outline" onClick={handleYoutubeOauth} disabled={busy}>
+            <button type="button" className="btn btn-outline" onClick={() => handleYoutubeOauth()} disabled={busy}>
               YouTube OAuth
             </button>
           ) : null}
@@ -325,7 +330,7 @@ const CustomAutomationContentFactoryAccountsPage = () => {
                   <div className="cf-bar"><span style={{ width: `${percent}%` }} /></div>
                   <div className="cf-meta">
                     <span>Здоровье {account.health_score}</span>
-                    <span>Сегодня постов: {account.posts_today}</span>
+                    <span>Слотов занято сегодня: {account.posts_today}</span>
                     <span>Последний пост: {formatWhen(account.last_posted_at)}</span>
                   </div>
                   {(account.warmup_events || []).length ? (
@@ -340,6 +345,11 @@ const CustomAutomationContentFactoryAccountsPage = () => {
                   )}
                   {account.last_error ? <p className="form-hint form-hint--error">{account.last_error}</p> : null}
                   <div className="cf-actions">
+                    {account.platform === 'youtube' && oauthReady ? (
+                      <button type="button" className="acc-btn acc-btn--ghost" disabled={busy} onClick={() => handleYoutubeOauth(account.id)}>
+                        Переподключить YouTube
+                      </button>
+                    ) : null}
                     {account.warmup && !account.warmup.complete ? (
                       <button type="button" className="acc-btn acc-btn--ghost" disabled={busy} onClick={() => patchAccount(account.id, { mark_warmed: true }, 'Аккаунт отмечен как уже живой')}>
                         Уже живой

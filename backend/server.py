@@ -8,11 +8,12 @@ from fastapi.responses import JSONResponse
 from fastapi.exceptions import HTTPException
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import PlainTextResponse
-from logging import getLogger
+from logging import Filter, getLogger
 from app.logger_config import setup_logger
 setup_logger()
 logger = getLogger(__name__)
 from app.services.error_log_service import record_error_log
+from app.router_custom.content_factory_router import get_signed_content_factory_media
 from app.middleware import (
     CSPMiddleware,
     RateLimitMiddleware,
@@ -365,6 +366,8 @@ class PrivateSessionMedia(StaticFiles):
         normalized = path.replace("\\", "/").lstrip("/").lower()
         if (
             normalized == "sessions"
+            or normalized == "content_factory"
+            or normalized.startswith("content_factory/")
             or normalized.startswith("sessions/")
             or "/sessions/" in f"/{normalized}"
             or normalized.endswith(".session")
@@ -373,6 +376,24 @@ class PrivateSessionMedia(StaticFiles):
             return PlainTextResponse("Not Found", status_code=404)
         return await super().get_response(path, scope)
 
+
+class FactoryMediaAccessLogFilter(Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path = args[2].partition("?")[0]
+            if path.startswith(("/media/content_factory/", "/api/custom/content-factory/media/")):
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
+getLogger("uvicorn.access").addFilter(FactoryMediaAccessLogFilter())
+app.add_api_route(
+    "/media/content_factory/{automation_id}/{video_id}/{name}",
+    get_signed_content_factory_media,
+    methods=["GET", "HEAD"],
+    include_in_schema=False,
+)
 
 media_root = Path(settings.MEDIA_ROOT)
 media_root.mkdir(parents=True, exist_ok=True)
