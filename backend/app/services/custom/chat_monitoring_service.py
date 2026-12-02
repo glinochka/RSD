@@ -1,13 +1,15 @@
 """Chat monitoring: fetch messages, deduplicate, classify leads, send DMs."""
+import asyncio
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from openai import APIConnectionError
+from sqlalchemy import Date, DateTime, bindparam, or_, select, text as sql_text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ...alembic.database import release_session_before_wait
@@ -29,6 +31,7 @@ from .telegram_invite import chat_entity_key
 from .telegram_error_handler import execute_with_telegram_retry
 from ...alembic.models import (
     ChatMessage,
+    ChatMonitorLLMBudget,
     ChatTarget,
     CustomAutomation,
     CustomLead,
@@ -39,9 +42,40 @@ from ...alembic.models import (
     SocialAccount,
 )
 from ...config import settings
-from ...services.ai_authoring import ai_client
+from ...services.ai_authoring import ai_client as shared_ai_client
 
 logger = logging.getLogger(__name__)
+ai_client = shared_ai_client.with_options(max_retries=0)
+
+_QUEUE_BATCH_SIZE = 100
+_MAX_MESSAGE_AGE = timedelta(hours=6)
+_PROCESS_TIMEOUT_SECONDS = 120
+_LEASE_DURATION = timedelta(minutes=3)
+_PROVIDER_COOLDOWN = timedelta(minutes=30)
+_HOURLY_LLM_REQUEST_LIMIT = 20
+
+
+class _BudgetPaused(ProviderOutage):
+    pass
+
+
+_RESERVE_LLM_CALL = sql_text("""
+    INSERT INTO custom_chat_monitor_llm_budget (utc_day, attempts, utc_hour, hourly_attempts)
+    VALUES (:utc_day, 1, :utc_hour, 1)
+    ON CONFLICT (utc_day) DO UPDATE SET
+        attempts = custom_chat_monitor_llm_budget.attempts + 1,
+        utc_hour = excluded.utc_hour,
+        hourly_attempts = CASE WHEN custom_chat_monitor_llm_budget.utc_hour = excluded.utc_hour
+            THEN custom_chat_monitor_llm_budget.hourly_attempts + 1 ELSE 1 END
+    WHERE custom_chat_monitor_llm_budget.attempts < :request_limit
+      AND (custom_chat_monitor_llm_budget.utc_hour < excluded.utc_hour
+           OR (custom_chat_monitor_llm_budget.utc_hour = excluded.utc_hour
+               AND custom_chat_monitor_llm_budget.hourly_attempts < :hourly_limit))
+      AND (custom_chat_monitor_llm_budget.retry_after IS NULL OR custom_chat_monitor_llm_budget.retry_after <= :now)
+    RETURNING attempts
+""").bindparams(
+    bindparam("utc_day", type_=Date), bindparam("utc_hour", type_=DateTime), bindparam("now", type_=DateTime)
+)
 
 
 DEFAULT_TRIGGER_PROMPT = """Ты анализируешь сообщение в Telegram-чате.
@@ -78,6 +112,55 @@ DEFAULT_RESPONSE_PROMPT = """Напиши короткое дружелюбно�
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+async def _complete_text(session: AsyncSession, prompt: str, *, temperature: float) -> str:
+    now = _utc_now()
+    limit = settings.CUSTOM_MONITOR_LLM_REQUESTS_PER_DAY
+    if limit <= 0:
+        raise _BudgetPaused("llm_limit_reached")
+    attempt = await session.scalar(
+        _RESERVE_LLM_CALL,
+        {
+            "utc_day": now.date(),
+            "utc_hour": now.replace(minute=0, second=0, microsecond=0),
+            "request_limit": limit,
+            "hourly_limit": _HOURLY_LLM_REQUEST_LIMIT,
+            "now": now,
+        },
+    )
+    if attempt is None:
+        budget = await session.get(ChatMonitorLLMBudget, now.date(), populate_existing=True)
+        if budget is not None and budget.attempts >= limit:
+            raise _BudgetPaused("llm_limit_reached")
+        if budget is not None and budget.retry_after is not None and budget.retry_after > now:
+            raise _BudgetPaused("llm_provider_cooldown")
+        raise _BudgetPaused("llm_hourly_limit_reached")
+    # Persist the attempt before sending. A timeout can still be charged.
+    await release_session_before_wait(session)
+    try:
+        response = await ai_client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "user", "content": prompt[:8000]}],
+            max_tokens=300,
+            temperature=temperature,
+        )
+    except Exception as exc:
+        if not (isinstance(exc, APIConnectionError) or is_provider_outage(exc)):
+            raise
+        retry_after = _utc_now() + _PROVIDER_COOLDOWN
+        await session.execute(
+            update(ChatMonitorLLMBudget)
+            .where(
+                ChatMonitorLLMBudget.utc_day == now.date(),
+                or_(ChatMonitorLLMBudget.retry_after.is_(None), ChatMonitorLLMBudget.retry_after < retry_after),
+            )
+            .values(retry_after=retry_after)
+        )
+        await session.commit()
+        logger.warning("Chat monitor paused DeepSeek calls until %s UTC (%s)", retry_after, type(exc).__name__)
+        raise ProviderOutage("llm_provider_unavailable") from exc
+    return response.choices[0].message.content or ""
 
 
 def _naive_utc(value: datetime | None) -> datetime | None:
@@ -146,14 +229,7 @@ async def _classify_message(
             template,
             {"text": text or "", "offer": offer or "услуги компании"},
         )
-        await release_session_before_wait(session)
-        response = await ai_client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=300,
-            temperature=0.3,
-        )
-        data = _extract_json(response.choices[0].message.content or "")
+        data = _extract_json(await _complete_text(session, prompt, temperature=0.3))
         return {
             "is_lead": bool(data.get("is_lead", False)),
             "confidence": float(data.get("confidence") or 0.0),
@@ -161,11 +237,10 @@ async def _classify_message(
             "contact_type": str(data.get("contact_type") or "telegram"),
             "contact_value": str(data.get("contact_value") or ""),
         }
+    except (ProviderOutage, SQLAlchemyError):
+        raise
     except Exception as exc:
-        if is_provider_outage(exc):
-            logger.warning("Message classification stopped: provider error: %s", exc)
-            raise ProviderOutage(str(exc)[:300]) from exc
-        logger.warning("Message classification failed: %s", exc)
+        logger.warning("Message classification failed (%s)", type(exc).__name__)
         return {"is_lead": False, "confidence": 0.0, "reason": "llm_error", "contact_type": "telegram", "contact_value": ""}
 
 
@@ -191,14 +266,9 @@ async def _generate_response(
             await _load_prompt(session, automation_id, PromptType.CHAT_MONITORING_RESPONSE.value),
             {"text": text or ""},
         )
-        await release_session_before_wait(session)
-        response = await ai_client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=300,
-            temperature=0.7,
-        )
-        return _response_text_from_llm(response.choices[0].message.content or "")
+        return _response_text_from_llm(await _complete_text(session, prompt, temperature=0.7))
+    except (ProviderOutage, SQLAlchemyError):
+        raise
     except Exception as exc:
         logger.warning("Response generation failed: %s", exc)
         return "Здравствуйте! Увидел ваш вопрос в чате. Готов помочь — напишите, что именно интересует."
@@ -281,7 +351,7 @@ async def fetch_messages_for_chat(
                     sender_name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)])).strip()
                     messages.append({
                         "external_message_id": str(msg.id),
-                        "external_chat_id": str(getattr(entity, "id", chat_target.external_chat_id) or ""),
+                        "external_chat_id": str(chat_target.external_chat_id or getattr(entity, "id", "") or ""),
                         "sender_id": str(sender_id) if sender_id else None,
                         "sender_username": sender_username,
                         "sender_name": sender_name or sender_username,
@@ -304,13 +374,11 @@ async def save_chat_message(
     ignore_as: str | None = None,
 ) -> ChatMessage | None:
     dedup_key = f"telegram:{data['external_chat_id']}:{data['external_message_id']}"
-
-    existing = await session.scalar(
-        select(ChatMessage).where(
-            ChatMessage.custom_automation_id == chat_target.custom_automation_id,
-            ChatMessage.dedup_key == dedup_key,
-        )
+    existing_query = select(ChatMessage).where(
+        ChatMessage.custom_automation_id == chat_target.custom_automation_id,
+        ChatMessage.dedup_key == dedup_key,
     )
+    existing = await session.scalar(existing_query)
     if existing:
         return existing
 
@@ -330,21 +398,17 @@ async def save_chat_message(
         matched_intent=ignore_as,
         created_at=_utc_now(),
     )
-    session.add(message)
     try:
-        await session.commit()
+        async with session.begin_nested():
+            session.add(message)
+            await session.flush()
     except IntegrityError:
-        await session.rollback()
-        existing = await session.scalar(
-            select(ChatMessage).where(
-                ChatMessage.custom_automation_id == chat_target.custom_automation_id,
-                ChatMessage.dedup_key == dedup_key,
-            )
-        )
-        if existing:
-            return existing
-        return None
-    await session.refresh(message)
+        existing = await session.scalar(existing_query)
+        if existing is None:
+            raise
+        await session.commit()
+        return existing
+    await session.commit()
     return message
 
 
@@ -515,14 +579,25 @@ async def process_unprocessed_messages(
     *,
     confidence_threshold: float = 0.6,
 ) -> dict[str, Any]:
-    result = await session.execute(
-        select(ChatMessage).where(
-            ChatMessage.custom_automation_id == automation_id,
-            ChatMessage.is_processed.is_(False),
-            ChatMessage.is_duplicate.is_(False),
-        ).order_by(ChatMessage.sent_at.asc())
+    pending = (
+        ChatMessage.custom_automation_id == automation_id,
+        ChatMessage.is_processed.is_(False),
+        ChatMessage.is_duplicate.is_(False),
     )
-    messages = result.scalars().all()
+    cutoff = _utc_now() - _MAX_MESSAGE_AGE
+    await session.execute(
+        update(ChatMessage)
+        .where(*pending, ChatMessage.sent_at < cutoff, ChatMessage.matched_intent.is_distinct_from("lead_pending"))
+        .values(is_processed=True, matched_intent="expired")
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    message_ids = await session.scalars(
+        select(ChatMessage.id)
+        .where(*pending)
+        .order_by(ChatMessage.sent_at.desc(), ChatMessage.id.desc())
+        .limit(_QUEUE_BATCH_SIZE)
+    )
     own_keys = await load_own_sender_keys(session, automation_id)
     shill_ids_by_chat: dict[int, set[str]] = {}
     from .chat_monitoring_module_service import runtime_monitor_cfg
@@ -539,9 +614,13 @@ async def process_unprocessed_messages(
 
     leads_created = 0
     errors = 0
-    for chat_message in messages:
-        message_id = chat_message.id
+    processed = 0
+    paused_reason = None
+    for message_id in message_ids:
         try:
+            chat_message = await session.get(ChatMessage, message_id)
+            if chat_message is None:
+                continue
             chat_id = chat_message.chat_target_id
             if chat_id not in shill_ids_by_chat:
                 shill_ids_by_chat[chat_id] = await load_shilling_message_ids(session, automation_id, chat_id)
@@ -549,6 +628,7 @@ async def process_unprocessed_messages(
                 chat_message.is_processed = True
                 chat_message.matched_intent = "out_of_scope"
                 await session.commit()
+                processed += 1
                 continue
             if message_is_own_activity(
                 {
@@ -563,6 +643,7 @@ async def process_unprocessed_messages(
                 chat_message.is_processed = True
                 chat_message.matched_intent = "own_activity"
                 await session.commit()
+                processed += 1
                 continue
             if chat_message.matched_intent == "lead_pending":
                 classification = {
@@ -578,6 +659,7 @@ async def process_unprocessed_messages(
                     chat_message.is_processed = True
                     chat_message.matched_intent = "not_request"
                     await session.commit()
+                    processed += 1
                     continue
                 classification = await _classify_message(
                     session, automation_id, chat_message.text, offer=offer
@@ -590,6 +672,7 @@ async def process_unprocessed_messages(
                     chat_message.matched_intent = "not_lead"
                     chat_message.trigger_confidence = classification["confidence"]
                     await session.commit()
+                    processed += 1
                     continue
                 chat_message.matched_intent = "lead_pending"
                 chat_message.trigger_confidence = classification["confidence"]
@@ -635,10 +718,16 @@ async def process_unprocessed_messages(
             success = await _send_dm_and_create_lead(session, automation_id, chat_message, classification)
             if success:
                 leads_created += 1
+                processed += 1
             else:
                 errors += 1
-        except ProviderOutage:
+        except _BudgetPaused as exc:
             await session.rollback()
+            paused_reason = str(exc)
+            break
+        except ProviderOutage as exc:
+            await session.rollback()
+            paused_reason = str(exc)
             errors += 1
             break
         except Exception as exc:
@@ -646,7 +735,12 @@ async def process_unprocessed_messages(
             logger.exception("Processing chat message %s failed: %s", message_id, exc)
             errors += 1
 
-    return {"processed": len(messages), "leads_created": leads_created, "errors": errors}
+    return {
+        "processed": processed,
+        "leads_created": leads_created,
+        "errors": errors,
+        "paused_reason": paused_reason,
+    }
 
 
 async def scan_chats_and_process(
@@ -662,6 +756,39 @@ async def scan_chats_and_process(
         if not automation or not automation.is_chat_monitoring_enabled:
             logger.info("Chat monitoring disabled or automation not found for %s", automation_id)
             return {"status": "skipped", "reason": "feature_disabled"}
+
+        now = _utc_now()
+        lease_until = now + _LEASE_DURATION
+        claimed = await session.scalar(
+            update(CustomAutomation)
+            .where(
+                CustomAutomation.id == automation_id,
+                CustomAutomation.is_chat_monitoring_enabled.is_(True),
+                or_(CustomAutomation.chat_monitor_lease_until.is_(None), CustomAutomation.chat_monitor_lease_until <= now),
+            )
+            .values(chat_monitor_lease_until=lease_until)
+            .returning(CustomAutomation.id)
+        )
+        await session.commit()
+        if claimed is None:
+            return {"status": "skipped", "reason": "already_processing"}
+
+        try:
+            async with asyncio.timeout(_PROCESS_TIMEOUT_SECONDS):
+                processing = await process_unprocessed_messages(
+                    session, automation_id, confidence_threshold=confidence_threshold
+                )
+        except TimeoutError:
+            logger.warning("Chat monitoring processing timed out for automation %s", automation_id)
+            processing = {"paused_reason": "processing_timeout"}
+        finally:
+            await session.rollback()
+            await session.execute(
+                update(CustomAutomation)
+                .where(CustomAutomation.id == automation_id, CustomAutomation.chat_monitor_lease_until == lease_until)
+                .values(chat_monitor_lease_until=None)
+            )
+            await session.commit()
 
         chats = await list_monitor_chats(session, automation_id)
         chats.sort(key=lambda item: (item.last_scanned_at is not None, item.last_scanned_at or _utc_now(), item.id))
@@ -692,5 +819,4 @@ async def scan_chats_and_process(
                 await session.rollback()
                 logger.warning("Scan chat %s failed: %s", chat_id, exc)
 
-        processing = await process_unprocessed_messages(session, automation_id, confidence_threshold=confidence_threshold)
         return {"chats_scanned": scanned, "messages_fetched": fetched, **processing}

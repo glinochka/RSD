@@ -129,7 +129,9 @@ async def handle_listened_group_message(
         pool = await load_work_pool(session, automation_id, cfg, task_key="chat_monitoring")
         if pool.active and chat.id not in pool.chat_ids:
             return None
-        saved = await _persist_and_maybe_process(
+        from .chat_monitoring_service import save_chat_message
+
+        saved = await save_chat_message(
             session,
             chat,
             {
@@ -142,17 +144,4 @@ async def handle_listened_group_message(
                 "sent_at": _naive_utc(sent_at),
             },
         )
-        return {"status": "saved" if saved else "skip"}
-
-
-async def _persist_and_maybe_process(session: AsyncSession, chat: Any, data: dict[str, Any]) -> bool:
-    from .chat_monitoring_service import process_unprocessed_messages, save_chat_message
-
-    row = await save_chat_message(session, chat, data)
-    if row is None:
-        return False
-    try:
-        await process_unprocessed_messages(session, chat.custom_automation_id)
-    except Exception:
-        logger.debug("Lead intercept process after listen skipped", exc_info=True)
-    return True
+        return {"status": "saved" if saved is not None else "skip"}

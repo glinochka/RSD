@@ -2099,6 +2099,7 @@ class CustomAutomation(Base):
     is_chat_monitoring_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false", nullable=False
     )
+    chat_monitor_lease_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     lead_keywords: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     is_neurocommenting_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="false", nullable=False
@@ -2977,6 +2978,16 @@ class PendingChatAction(Base):
     automation: Mapped["CustomAutomation"] = relationship(back_populates="pending_chat_actions")
     chat_target: Mapped["ChatTarget"] = relationship()
     social_account: Mapped["SocialAccount"] = relationship()
+
+
+class ChatMonitorLLMBudget(Base):
+    __tablename__ = "custom_chat_monitor_llm_budget"
+
+    utc_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    utc_hour: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    hourly_attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class ChatMessage(Base):

@@ -1,4 +1,5 @@
 """Backend tests for /custom mass-automation subsystem."""
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1702,8 +1703,6 @@ class TestLeadKeywords:
     async def test_provider_error_does_not_mark_not_lead_or_scan_the_tail(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
     ):
-        from datetime import datetime
-
         from app.services.custom.chat_monitoring_service import process_unprocessed_messages
 
         custom_automation.lead_keywords = ["seo"]
@@ -1714,8 +1713,7 @@ class TestLeadKeywords:
         second = await self._add_message(
             test_session, custom_automation, "Нужен SEO сервис", external_id="p402-2"
         )
-        first.sent_at = datetime(2026, 11, 20, 5, 8, 0)
-        second.sent_at = datetime(2026, 11, 20, 5, 9, 0)
+        automation_id = custom_automation.id
         await test_session.commit()
         calls = {"n": 0}
 
@@ -1729,7 +1727,10 @@ class TestLeadKeywords:
             "app.services.custom.chat_monitoring_service.ai_client.chat.completions.create",
             new=boom,
         ):
-            await process_unprocessed_messages(test_session, custom_automation.id)
+            result = await process_unprocessed_messages(test_session, automation_id)
+            assert result["paused_reason"] == "llm_provider_unavailable"
+            result = await process_unprocessed_messages(test_session, automation_id)
+            assert result["paused_reason"] == "llm_provider_cooldown"
 
         assert calls["n"] == 1
         await test_session.refresh(first)
@@ -1743,8 +1744,6 @@ class TestLeadKeywords:
     async def test_model_words_timeout_quota_auth_do_not_stop_the_pass(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
     ):
-        from datetime import datetime
-
         from app.services.custom.chat_monitoring_service import process_unprocessed_messages
 
         custom_automation.lead_keywords = ["seo"]
@@ -1755,9 +1754,6 @@ class TestLeadKeywords:
         second = await self._add_message(
             test_session, custom_automation, "Нужен SEO сервис", external_id="words-2"
         )
-        first.sent_at = datetime(2026, 11, 20, 5, 8, 0)
-        second.sent_at = datetime(2026, 11, 20, 5, 9, 0)
-        await test_session.commit()
         calls = {"n": 0}
 
         async def bad(*args, **kwargs):
@@ -1781,8 +1777,6 @@ class TestLeadKeywords:
     async def test_plain_model_failure_still_marks_not_lead_and_continues(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
     ):
-        from datetime import datetime
-
         from app.services.custom.chat_monitoring_service import process_unprocessed_messages
 
         custom_automation.lead_keywords = ["seo"]
@@ -1793,9 +1787,6 @@ class TestLeadKeywords:
         second = await self._add_message(
             test_session, custom_automation, "Нужен SEO сервис", external_id="plain-2"
         )
-        first.sent_at = datetime(2026, 11, 20, 5, 8, 0)
-        second.sent_at = datetime(2026, 11, 20, 5, 9, 0)
-        await test_session.commit()
         calls = {"n": 0}
 
         async def bad(*args, **kwargs):
@@ -1815,6 +1806,104 @@ class TestLeadKeywords:
         assert first.matched_intent == "not_lead"
         assert second.is_processed is True
         assert second.matched_intent == "not_lead"
+
+    async def test_listener_enqueues_without_invoking_the_classifier(
+        self, test_engine, test_session: AsyncSession, custom_automation: CustomAutomation, monkeypatch
+    ):
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+        from app.services.custom import chat_lead_listener as listener, chat_monitoring_service as monitor
+
+        custom_automation.is_chat_monitoring_enabled = True
+        original = await self._add_message(test_session, custom_automation, "Нужен SEO")
+        chat = await test_session.get(ChatTarget, original.chat_target_id)
+        classify = AsyncMock()
+        monkeypatch.setattr(listener, "async_session_maker", async_sessionmaker(test_engine, expire_on_commit=False))
+        monkeypatch.setattr(monitor, "process_unprocessed_messages", classify)
+        for _ in range(2):
+            assert await listener.handle_listened_group_message(
+                automation_id=custom_automation.id, account_id=1, chat_id=int(chat.external_chat_id),
+                username=None, message_id="new-event", text="Нужен SEO", sent_at=datetime.now(timezone.utc),
+                sender_id=99, sender_username=None, sender_name=None,
+            ) == {"status": "saved"}
+        classify.assert_not_awaited()
+        assert await test_session.scalar(
+            select(func.count(ChatMessage.id)).where(ChatMessage.external_message_id == "new-event")
+        ) == 1
+
+    async def test_old_unclassified_rows_are_saved_but_not_sent_to_deepseek(
+        self, test_session: AsyncSession, custom_automation: CustomAutomation, monkeypatch
+    ):
+        from app.services.custom import chat_monitoring_service as monitor
+
+        old = await self._add_message(test_session, custom_automation, "Нужен SEO", external_id="old")
+        old.sent_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=7)
+        await test_session.commit()
+        classify = AsyncMock()
+        monkeypatch.setattr(monitor, "_classify_message", classify)
+        await monitor.process_unprocessed_messages(test_session, custom_automation.id)
+        classify.assert_not_awaited()
+        await test_session.refresh(old)
+        assert old.text == "Нужен SEO"
+        assert old.is_processed and old.matched_intent == "expired"
+
+    async def test_provider_budget_covers_classification_and_response_across_sessions(
+        self, test_session: AsyncSession, verify_session: AsyncSession, custom_automation: CustomAutomation, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from app.services.custom import chat_monitoring_service as monitor
+
+        monkeypatch.setattr(monitor.settings, "CUSTOM_MONITOR_LLM_REQUESTS_PER_DAY", 2)
+        monkeypatch.setattr(monitor, "_HOURLY_LLM_REQUEST_LIMIT", 1)
+        now = datetime(2026, 12, 2, 9, 0)
+        monkeypatch.setattr(monitor, "_utc_now", lambda: now)
+        reply = SimpleNamespace(message=SimpleNamespace(content='{"is_lead": false, "message": "OK"}'))
+        create = AsyncMock(return_value=SimpleNamespace(choices=[reply]))
+        monkeypatch.setattr(monitor.ai_client.chat.completions, "create", create)
+        automation_id = custom_automation.id
+
+        await monitor._classify_message(test_session, automation_id, "Нужен SEO")
+        with pytest.raises(monitor.ProviderOutage, match="llm_hourly_limit_reached"):
+            await monitor._generate_response(verify_session, automation_id, "Нужен SEO")
+        await verify_session.rollback()
+        now += timedelta(hours=1)
+        assert await monitor._generate_response(verify_session, automation_id, "Нужен SEO") == "OK"
+        with pytest.raises(monitor.ProviderOutage, match="llm_limit_reached"):
+            await monitor._classify_message(test_session, automation_id, "Нужен SEO")
+        assert create.await_count == 2
+        assert monitor.ai_client.max_retries == 0
+
+    async def test_scheduled_and_manual_runs_share_the_same_queue_lease(
+        self, test_engine, test_session: AsyncSession, custom_automation: CustomAutomation, monkeypatch
+    ):
+        import asyncio
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+        from app.alembic import database
+        from app.services.custom import chat_monitoring_service as monitor
+
+        custom_automation.is_chat_monitoring_enabled = True
+        await test_session.commit()
+        automation_id = custom_automation.id
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def process(*args, **kwargs):
+            entered.set()
+            await finish.wait()
+            return {"processed": 0}
+
+        monkeypatch.setattr(database, "async_session_maker", async_sessionmaker(test_engine, expire_on_commit=False))
+        monkeypatch.setattr(monitor, "process_unprocessed_messages", process)
+        monkeypatch.setattr(monitor, "list_monitor_chats", AsyncMock(return_value=[]))
+        first = asyncio.create_task(monitor.scan_chats_and_process(automation_id))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert await monitor.scan_chats_and_process(automation_id) == {
+                "status": "skipped", "reason": "already_processing"
+            }
+        finally:
+            finish.set()
+            await first
+        assert (await monitor.scan_chats_and_process(automation_id))["processed"] == 0
 
     async def test_monitor_sees_lab_group_even_if_status_pending(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
