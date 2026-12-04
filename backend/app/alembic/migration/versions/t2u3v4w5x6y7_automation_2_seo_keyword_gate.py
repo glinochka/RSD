@@ -19,7 +19,10 @@ def upgrade() -> None:
                 COALESCE(module_settings, '{}'::jsonb),
                 '{chat_monitoring}',
                 COALESCE(module_settings->'chat_monitoring', '{}'::jsonb)
-                    || '{"keywords":["seo","сео"],"require_keyword_match":true}'::jsonb,
+                    || jsonb_build_object(
+                        'keywords', jsonb_build_array('seo', 'сео'),
+                        'require_keyword_match', true
+                    ),
                 true
             )
         WHERE id = 2
