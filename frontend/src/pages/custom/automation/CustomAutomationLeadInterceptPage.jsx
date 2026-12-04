@@ -298,18 +298,20 @@ const CustomAutomationLeadInterceptPage = () => {
       <div className="nc-card">
         <div className="nc-card-head"><h2>Оффер и фильтр</h2></div>
         <p className="nc-muted">
-          Слова — подсказка модели, что вы продаёте. Сообщение не обязано их содержать: «кто знает где сделать» тоже уйдёт в классификатор.
-          Флуд без запроса в ЛС не пишется.
+          {settings.require_keyword_match
+            ? 'В DeepSeek попадут только сообщения с одним из этих слов. Модель проверит, является ли сообщение заявкой.'
+            : 'Слова помогают модели понять оффер. Сообщение с общим запросом тоже может попасть в классификатор.'}
         </p>
         <textarea
           className="nc-area"
           style={{ marginTop: 12 }}
           value={(settings.keywords || []).join(', ')}
           onChange={(event) => patch({ keywords: event.target.value.split(/[\n,;]+/).map((item) => item.trim()).filter(Boolean) })}
-          placeholder="seo, сайт, продвижение — темы оффера"
+          placeholder="SEO, сео"
         />
         <div style={{ marginTop: 12 }}>
-          <FeatureToggle compact title="Ночной простой" description="Ночью по Москве в ЛС не пишем." checked={Boolean(settings.respect_night_hours)} onChange={(value) => persistFlag({ respect_night_hours: value })} />
+          <FeatureToggle compact title="Только с ключевыми словами" description="Проверять совпадение до обращения к DeepSeek." checked={Boolean(settings.require_keyword_match)} onChange={(value) => persistFlag({ require_keyword_match: value })} />
+          <FeatureToggle compact title="Ночной простой" description="Ночью перехват не сканирует чаты и не обращается к модели." checked={Boolean(settings.respect_night_hours)} onChange={(value) => persistFlag({ respect_night_hours: value })} />
           <div style={{ marginTop: 8 }}>
             <UbtCurrentChats checked={settings.include_joined} onChange={(value) => persistFlag({ include_joined: value })} />
           </div>

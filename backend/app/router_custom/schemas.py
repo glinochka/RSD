@@ -1446,6 +1446,7 @@ class ChatMonitoringSettings(BaseModel):
     chat_assignments: dict[str, list[int]] = Field(default_factory=dict)
     reserve_chat_ids: list[int] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
+    require_keyword_match: bool = False
     max_per_account: int = 15
     join_delay_min: int = 1200
     join_delay_max: int = 2400

@@ -594,14 +594,6 @@ async def process_unprocessed_messages(
         .execution_options(synchronize_session=False)
     )
     await session.commit()
-    message_ids = await session.scalars(
-        select(ChatMessage.id)
-        .where(*pending)
-        .order_by(ChatMessage.sent_at.desc(), ChatMessage.id.desc())
-        .limit(_QUEUE_BATCH_SIZE)
-    )
-    own_keys = await load_own_sender_keys(session, automation_id)
-    shill_ids_by_chat: dict[int, set[str]] = {}
     from .chat_monitoring_module_service import runtime_monitor_cfg
     from .task_targets import load_work_pool
 
@@ -610,6 +602,34 @@ async def process_unprocessed_messages(
     keywords = cfg.get("keywords") or normalize_lead_keywords(
         getattr(automation, "lead_keywords", None) if automation else None
     )
+    strict_keywords = bool(cfg.get("require_keyword_match"))
+    if strict_keywords:
+        # Clear historical keyword misses before the paid-call budget can stop
+        # the queue. Never discard a lead that has already passed classification.
+        candidates = (await session.execute(
+            select(ChatMessage.id, ChatMessage.text)
+            .where(*pending, ChatMessage.matched_intent.is_distinct_from("lead_pending"))
+            .order_by(ChatMessage.sent_at.desc(), ChatMessage.id.desc())
+            .limit(2000)
+        )).all()
+        misses = [message_id for message_id, message_text in candidates
+                  if not should_classify_lead_text(message_text, keywords, require_keyword_match=True)]
+        if misses:
+            await session.execute(
+                update(ChatMessage)
+                .where(ChatMessage.id.in_(misses), *pending)
+                .values(is_processed=True, matched_intent="not_request")
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+    message_ids = await session.scalars(
+        select(ChatMessage.id)
+        .where(*pending)
+        .order_by(ChatMessage.sent_at.desc(), ChatMessage.id.desc())
+        .limit(_QUEUE_BATCH_SIZE)
+    )
+    own_keys = await load_own_sender_keys(session, automation_id)
+    shill_ids_by_chat: dict[int, set[str]] = {}
     offer = _offer_context(automation, keywords)
     work_pool = await load_work_pool(session, automation_id, cfg, task_key="chat_monitoring")
     pool_ids = work_pool.chat_ids if work_pool.active else set()
@@ -657,7 +677,9 @@ async def process_unprocessed_messages(
                     or str(chat_message.sender_id or ""),
                 }
             else:
-                if not should_classify_lead_text(chat_message.text, keywords):
+                if not should_classify_lead_text(
+                    chat_message.text, keywords, require_keyword_match=strict_keywords
+                ):
                     chat_message.is_processed = True
                     chat_message.matched_intent = "not_request"
                     await session.commit()
@@ -825,6 +847,10 @@ async def scan_chats_and_process(
                         continue
                     for data in messages:
                         ignore = "own_activity" if message_is_own_activity(data, own_keys, shill_ids) else None
+                        if ignore is None and cfg.get("require_keyword_match") and not should_classify_lead_text(
+                            data["text"], cfg.get("keywords"), require_keyword_match=True
+                        ):
+                            ignore = "not_request"
                         await save_chat_message(session, chat_target, data, ignore_as=ignore)
                     chat_target.last_scanned_at = _utc_now()
                     chat_target.updated_at = _utc_now()

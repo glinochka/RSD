@@ -36,6 +36,7 @@ DEFAULT_CM_SETTINGS: dict[str, Any] = {
     "chat_ids": [],
     "folder_ids": [],
     "keywords": [],
+    "require_keyword_match": False,
     "respect_night_hours": True,
     "max_per_account": 15,
     "join_delay_min": JOIN_DELAY_MIN_DEFAULT,
@@ -77,6 +78,7 @@ def normalize_cm_settings(raw: Any) -> dict[str, Any]:
     data["chat_ids"] = _as_int_list(incoming.get("chat_ids"))
     data["folder_ids"] = _as_int_list(incoming.get("folder_ids"))
     data["keywords"] = normalize_lead_keywords(incoming.get("keywords"))
+    data["require_keyword_match"] = bool(incoming.get("require_keyword_match", False))
     data["respect_night_hours"] = bool(incoming.get("respect_night_hours", True))
     apply_account_pacing(data, incoming, cap_default=15)
     data["join_delay_min"], data["join_delay_max"] = clamp_join_delay_pair(incoming)
@@ -206,6 +208,8 @@ def _issues(settings: dict[str, Any], *, enabled: bool, chats: list[dict[str, An
         issues.append("Модуль перехвата заявок выключен")
     if not settings.get("account_ids"):
         issues.append("Не выбраны аккаунты, которые пишут лиду в ЛС")
+    if settings.get("require_keyword_match") and not settings.get("keywords"):
+        issues.append("Для фильтра по ключевым словам добавьте хотя бы одно слово")
     if not settings.get("chat_ids") and not settings.get("folder_ids"):
         issues.append("Не указаны целевые чаты для прослушки")
     selected = {item["id"] for item in chats if item["id"] in set(settings.get("chat_ids") or [])}

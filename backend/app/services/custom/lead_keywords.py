@@ -97,10 +97,18 @@ def looks_like_lead_request(text: str) -> bool:
     return bool(_REQUEST_RE.search(haystack))
 
 
-def should_classify_lead_text(text: str, keywords: list[str] | None = None) -> bool:
-    """LLM only for request-like lines or an explicit offer-keyword hit."""
-    if matched_lead_keyword(text, keywords or []):
+def should_classify_lead_text(
+    text: str,
+    keywords: list[str] | None = None,
+    *,
+    require_keyword_match: bool = False,
+) -> bool:
+    """Apply the configured keyword gate before a paid classification call."""
+    matched = matched_lead_keyword(text, keywords or [])
+    if matched:
         return True
+    if require_keyword_match:
+        return False
     return looks_like_lead_request(text)
 
 

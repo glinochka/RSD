@@ -1454,6 +1454,10 @@ class TestLeadKeywords:
         assert should_classify_lead_text("Кто делает SEO?", [])
         assert should_classify_lead_text("нужен сео специалист", ["seo"])
         assert not should_classify_lead_text("lol kek", ["seo"])
+        assert not should_classify_lead_text(
+            "Кто знает где можно продвинуть магазин?", ["seo"], require_keyword_match=True
+        )
+        assert should_classify_lead_text("Подскажите SEO специалиста", ["seo"], require_keyword_match=True)
 
     async def test_group_listener_skips_channel_posts(self):
         from types import SimpleNamespace
@@ -1549,6 +1553,46 @@ class TestLeadKeywords:
         assert message.is_processed is True
         assert message.matched_intent == "not_request"
         assert result["leads_created"] == 0
+
+    async def test_strict_keywords_clear_backlog_before_paid_call(
+        self, test_session: AsyncSession, custom_automation: CustomAutomation
+    ):
+        from app.services.custom.chat_monitoring_service import process_unprocessed_messages
+
+        custom_automation.lead_keywords = ["seo", "сео"]
+        custom_automation.module_settings = {
+            **(custom_automation.module_settings or {}),
+            "chat_monitoring": {"require_keyword_match": True, "keywords": ["seo", "сео"]},
+        }
+        await test_session.commit()
+        target = await self._add_message(
+            test_session, custom_automation, "Подскажите SEO специалиста", external_id="seo-hit"
+        )
+        for number in range(120):
+            test_session.add(ChatMessage(
+                custom_automation_id=custom_automation.id,
+                chat_target_id=target.chat_target_id,
+                external_message_id=f"miss-{number}", external_chat_id="111",
+                sender_id="99", sender_username="lead", sender_name="Lead",
+                text="Кто знает где можно сделать магазин?",
+                sent_at=target.sent_at + timedelta(seconds=number + 1),
+                dedup_key=f"telegram:111:miss-{number}",
+                is_processed=False, is_duplicate=False,
+            ))
+        await test_session.commit()
+        with patch(
+            "app.services.custom.chat_monitoring_service._classify_message",
+            new=AsyncMock(return_value={"is_lead": False, "confidence": 0.1}),
+        ) as classify:
+            await process_unprocessed_messages(test_session, custom_automation.id)
+        classify.assert_awaited_once()
+        assert "SEO" in classify.await_args.args[2]
+        assert await test_session.scalar(
+            select(func.count(ChatMessage.id)).where(
+                ChatMessage.custom_automation_id == custom_automation.id,
+                ChatMessage.matched_intent == "not_request",
+            )
+        ) == 120
 
     async def test_empty_keywords_still_classify_request(
         self, test_session: AsyncSession, custom_automation: CustomAutomation

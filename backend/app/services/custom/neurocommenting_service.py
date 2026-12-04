@@ -1,4 +1,5 @@
 """Neurocommenting: pool accounts leave relevant comments on posts."""
+import asyncio
 import json
 import logging
 import random
@@ -87,7 +88,9 @@ POST_MAX_AGE = timedelta(hours=6)
 # within the first few minutes of a post.  We always wait at least this long.
 POST_COMMENT_DELAY_MIN_SECONDS = 3 * 60   # 3 min
 POST_COMMENT_DELAY_MAX_SECONDS = 4 * 60   # 4 min
-_COMMENT_SCAN_BATCH = 40
+_COMMENT_SCAN_BATCH = 4
+_READ_TIMEOUT_SECONDS = 25
+_PASS_SCAN_BUDGET_SECONDS = 110
 _TERMINAL_COMMENT_ERRORS = frozenset({"no_discussion", "comments_closed", "discussion_private"})
 _SKIP_DIGEST_SECONDS = 600
 _last_skip_digest_at: dict[int, datetime] = {}
@@ -105,6 +108,7 @@ _SKIP_DIGEST_LABELS = {
     "deferred": "отложено",
     "paused": "на паузе",
     "account_blocked": "аккаунт заблокирован",
+    "read_timeout": "тайм-аут чтения",
 }
 
 
@@ -611,7 +615,7 @@ async def process_chat_target(
         posts = []
         await session.commit()
         try:
-            async with TelegramAccountClient.for_account(account) as client:
+            async with asyncio.timeout(_READ_TIMEOUT_SECONDS), TelegramAccountClient.for_account(account) as client:
                 probe = await probe_comments_readonly(client, chat_target)
                 if probe.members_count:
                     chat_target.members_count = probe.members_count
@@ -657,6 +661,11 @@ async def process_chat_target(
                 if not lab_mode and respect_night and not farm_overlap_active_hours():
                     return await _skip_chat(session, chat_target, "night")
             break
+        except TimeoutError:
+            logger.warning("Reading channel %s timed out", chat_target.id)
+            await session.rollback()
+            await commit_chat_scan(session, chat_target)
+            return {"status": "error", "reason": "read_timeout"}
         except Exception as exc:
             logger.warning("Fetch posts for chat %s failed: %s", chat_target.id, exc)
             if await recover_reader_after_error(session, chat_target, account, exc):
@@ -905,7 +914,7 @@ async def process_chat_target(
 
 
 def _comment_scan_limit() -> int:
-    return max(int(settings.CUSTOM_ACTION_SCAN_BATCH or 20), _COMMENT_SCAN_BATCH)
+    return min(max(int(settings.CUSTOM_ACTION_SCAN_BATCH or 20), 1), _COMMENT_SCAN_BATCH)
 
 
 def _skip_digest_line(skip_counts: dict[str, int], *, chats: int, sent: int, deferred: int) -> str:
@@ -939,6 +948,7 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
     total_deferred = 0
     chat_count = 0
     skip_counts: dict[str, int] = {}
+    started_at = asyncio.get_running_loop().time()
     async with async_session_maker() as session:
         automation = await session.get(CustomAutomation, automation_id)
         if not automation:
@@ -955,7 +965,7 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
 
         try:
             flushed = await process_due_pending_actions(
-                session, automation_id, action_types=("neurocommenting",)
+                session, automation_id, action_types=("neurocommenting",), limit=1
             )
         except ProviderOutage:
             return {
@@ -1028,12 +1038,14 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
         )
         await session.commit()
         for chat_target in chats:
+            if asyncio.get_running_loop().time() - started_at >= _PASS_SCAN_BUDGET_SECONDS:
+                break
             try:
                 res = await process_chat_target(
                     session,
                     automation_id,
                     chat_target,
-                    max_comments_per_run=random.randint(1, 2),
+                    max_comments_per_run=1,
                     run_config=cfg,
                     work_pool=work_pool,
                 )
@@ -1044,6 +1056,8 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
                 deferred_now = int(res.get("deferred") or 0)
                 total_sent += sent_now
                 total_deferred += deferred_now
+                if sent_now or deferred_now:
+                    break
                 if sent_now == 0 and deferred_now == 0:
                     reason = str(res.get("reason") or "skipped")
                     skip_counts[reason] = skip_counts.get(reason, 0) + 1

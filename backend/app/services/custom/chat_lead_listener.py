@@ -130,6 +130,13 @@ async def handle_listened_group_message(
         if pool.active and chat.id not in pool.chat_ids:
             return None
         from .chat_monitoring_service import save_chat_message
+        from .lead_keywords import should_classify_lead_text
+
+        ignore_as = None
+        if cfg.get("require_keyword_match") and not should_classify_lead_text(
+            text, cfg.get("keywords"), require_keyword_match=True
+        ):
+            ignore_as = "not_request"
 
         saved = await save_chat_message(
             session,
@@ -143,5 +150,6 @@ async def handle_listened_group_message(
                 "text": text,
                 "sent_at": _naive_utc(sent_at),
             },
+            ignore_as=ignore_as,
         )
         return {"status": "saved" if saved is not None else "skip"}
