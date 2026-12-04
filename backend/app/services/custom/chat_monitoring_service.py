@@ -49,7 +49,9 @@ ai_client = shared_ai_client.with_options(max_retries=0)
 
 _QUEUE_BATCH_SIZE = 100
 _MAX_MESSAGE_AGE = timedelta(hours=6)
-_PROCESS_TIMEOUT_SECONDS = 120
+_PROCESS_TIMEOUT_SECONDS = 60
+_SCAN_BATCH_SIZE = 4
+_PER_CHAT_SCAN_TIMEOUT_SECONDS = 20
 _LEASE_DURATION = timedelta(minutes=3)
 _PROVIDER_COOLDOWN = timedelta(minutes=30)
 _HOURLY_LLM_REQUEST_LIMIT = 20
@@ -757,6 +759,16 @@ async def scan_chats_and_process(
             logger.info("Chat monitoring disabled or automation not found for %s", automation_id)
             return {"status": "skipped", "reason": "feature_disabled"}
 
+        from .account_pacing import farm_overlap_active_hours
+        from .chat_monitoring_module_service import runtime_monitor_cfg
+        from .work_mode import work_mode_from_automation
+
+        cfg = runtime_monitor_cfg(automation)
+        if cfg.get("respect_night_hours", True) and not farm_overlap_active_hours(
+            mode=work_mode_from_automation(automation)
+        ):
+            return {"status": "skipped", "reason": "outside_active_hours"}
+
         now = _utc_now()
         lease_until = now + _LEASE_DURATION
         claimed = await session.scalar(
@@ -792,7 +804,9 @@ async def scan_chats_and_process(
 
         chats = await list_monitor_chats(session, automation_id)
         chats.sort(key=lambda item: (item.last_scanned_at is not None, item.last_scanned_at or _utc_now(), item.id))
-        chats = chats[: settings.CUSTOM_MONITOR_SCAN_BATCH]
+        # A full batch of slow Telegram RPCs exceeds the scheduler's 180-second
+        # deadline. Rotate through a small batch on each minute-long pass.
+        chats = chats[: min(settings.CUSTOM_MONITOR_SCAN_BATCH, _SCAN_BATCH_SIZE)]
         own_keys = await load_own_sender_keys(session, automation_id)
 
         fetched = 0
@@ -801,22 +815,30 @@ async def scan_chats_and_process(
             scanned += 1
             chat_id = chat_target.id
             try:
-                shill_ids = await load_shilling_message_ids(session, automation_id, chat_id)
-                messages = await fetch_messages_for_chat(session, chat_target, limit=message_limit)
-                if not is_group_chat(chat_target):
+                async with asyncio.timeout(_PER_CHAT_SCAN_TIMEOUT_SECONDS):
+                    shill_ids = await load_shilling_message_ids(session, automation_id, chat_id)
+                    messages = await fetch_messages_for_chat(session, chat_target, limit=message_limit)
+                    if not is_group_chat(chat_target):
+                        chat_target.last_scanned_at = _utc_now()
+                        chat_target.updated_at = _utc_now()
+                        await session.commit()
+                        continue
+                    for data in messages:
+                        ignore = "own_activity" if message_is_own_activity(data, own_keys, shill_ids) else None
+                        await save_chat_message(session, chat_target, data, ignore_as=ignore)
                     chat_target.last_scanned_at = _utc_now()
                     chat_target.updated_at = _utc_now()
                     await session.commit()
-                    continue
-                for data in messages:
-                    ignore = "own_activity" if message_is_own_activity(data, own_keys, shill_ids) else None
-                    await save_chat_message(session, chat_target, data, ignore_as=ignore)
-                chat_target.last_scanned_at = _utc_now()
-                chat_target.updated_at = _utc_now()
-                await session.commit()
-                fetched += len(messages)
+                    fetched += len(messages)
             except Exception as exc:
                 await session.rollback()
-                logger.warning("Scan chat %s failed: %s", chat_id, exc)
+                # Move past a failing chat so it cannot monopolize every batch.
+                await session.execute(
+                    update(ChatTarget)
+                    .where(ChatTarget.id == chat_id)
+                    .values(last_scanned_at=_utc_now(), updated_at=_utc_now())
+                )
+                await session.commit()
+                logger.warning("Scan chat %s failed (%s)", chat_id, type(exc).__name__)
 
         return {"chats_scanned": scanned, "messages_fetched": fetched, **processing}

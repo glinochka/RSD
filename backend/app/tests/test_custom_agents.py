@@ -1905,6 +1905,56 @@ class TestLeadKeywords:
             await first
         assert (await monitor.scan_chats_and_process(automation_id))["processed"] == 0
 
+    async def test_slow_chat_scan_does_not_hang_the_monitor(
+        self, test_engine, test_session: AsyncSession, custom_automation: CustomAutomation, monkeypatch
+    ):
+        import asyncio
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+        from app.alembic import database
+        from app.services.custom import chat_monitoring_service as monitor
+
+        custom_automation.is_chat_monitoring_enabled = True
+        message = await self._add_message(test_session, custom_automation, "Нужен SEO")
+        chat = await test_session.get(ChatTarget, message.chat_target_id)
+        async def slow_fetch(*args, **kwargs):
+            await asyncio.sleep(1)
+            return []
+
+        monkeypatch.setattr(database, "async_session_maker", async_sessionmaker(test_engine, expire_on_commit=False))
+        monkeypatch.setattr(monitor, "process_unprocessed_messages", AsyncMock(return_value={"processed": 0}))
+        monkeypatch.setattr(monitor, "list_monitor_chats", AsyncMock(return_value=[chat]))
+        monkeypatch.setattr(monitor, "load_own_sender_keys", AsyncMock(return_value=set()))
+        monkeypatch.setattr(monitor, "load_shilling_message_ids", AsyncMock(return_value=set()))
+        monkeypatch.setattr(monitor, "fetch_messages_for_chat", slow_fetch)
+        monkeypatch.setattr(monitor, "_PER_CHAT_SCAN_TIMEOUT_SECONDS", 0.02)
+
+        result = await monitor.scan_chats_and_process(custom_automation.id)
+        assert result["chats_scanned"] == 1
+        assert result["messages_fetched"] == 0
+        await test_session.refresh(custom_automation)
+        await test_session.refresh(chat)
+        assert custom_automation.chat_monitor_lease_until is None
+        assert chat.last_scanned_at is not None
+
+    async def test_night_hours_skip_monitor_requests(
+        self, test_engine, test_session: AsyncSession, custom_automation: CustomAutomation, monkeypatch
+    ):
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+        from app.alembic import database
+        from app.services.custom import account_pacing, chat_monitoring_service as monitor
+
+        custom_automation.is_chat_monitoring_enabled = True
+        await test_session.commit()
+        monkeypatch.setattr(database, "async_session_maker", async_sessionmaker(test_engine, expire_on_commit=False))
+        monkeypatch.setattr(account_pacing, "farm_overlap_active_hours", lambda **kwargs: False)
+        process = AsyncMock()
+        monkeypatch.setattr(monitor, "process_unprocessed_messages", process)
+
+        assert await monitor.scan_chats_and_process(custom_automation.id) == {
+            "status": "skipped", "reason": "outside_active_hours"
+        }
+        process.assert_not_awaited()
+
     async def test_monitor_sees_lab_group_even_if_status_pending(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
     ):
