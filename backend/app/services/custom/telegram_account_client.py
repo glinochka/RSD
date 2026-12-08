@@ -661,10 +661,15 @@ class TelegramAccountClient:
                 raise SessionInvalidError(SESSION_RECONNECT_HINT)
             if self._converted_pyrogram and self._work_path:
                 copy_session_bundle(self._work_path, Path(self.session_path))
-        except Exception:
-            await self._close_client()
-            self._cleanup_work_dir()
-            self._release_locks()
+        except BaseException:
+            # asyncio.wait_for/timeout cancels in-flight connects. CancelledError
+            # does not inherit Exception, so without this cleanup the session
+            # lock stays held and every later task waits on the same file.
+            try:
+                await self._close_client()
+            finally:
+                self._cleanup_work_dir()
+                self._release_locks()
             raise
 
     async def keep_alive(self) -> "TelegramAccountClient":

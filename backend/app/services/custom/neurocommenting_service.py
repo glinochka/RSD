@@ -614,8 +614,10 @@ async def process_chat_target(
         tried.add(account.id)
         posts = []
         await session.commit()
+        read_stage = "session"
         try:
             async with asyncio.timeout(_READ_TIMEOUT_SECONDS), TelegramAccountClient.for_account(account) as client:
+                read_stage = "probe"
                 probe = await probe_comments_readonly(client, chat_target)
                 if probe.members_count:
                     chat_target.members_count = probe.members_count
@@ -634,12 +636,14 @@ async def process_chat_target(
                     return await _skip_chat(session, chat_target, "account_blocked")
                 if probe.comments_open is False:
                     return await _skip_chat(session, chat_target, "comments_closed")
+                read_stage = "entity"
                 entity = await client.get_entity(
                     chat_entity_key(chat_target)
                 )
                 apply_entity_metadata(chat_target, entity)
                 if not is_broadcast_channel(chat_target):
                     return await _skip_chat(session, chat_target, "not_channel")
+                read_stage = "history"
                 history = await client.client.get_messages(entity, limit=12)
                 posts, latest_id, cursor_reason = collect_new_channel_posts(
                     history, chat_target, lab_mode=lab_mode
@@ -662,7 +666,7 @@ async def process_chat_target(
                     return await _skip_chat(session, chat_target, "night")
             break
         except TimeoutError:
-            logger.warning("Reading channel %s timed out", chat_target.id)
+            logger.warning("Reading channel %s timed out at %s", chat_target.id, read_stage)
             await session.rollback()
             await commit_chat_scan(session, chat_target)
             return {"status": "error", "reason": "read_timeout"}

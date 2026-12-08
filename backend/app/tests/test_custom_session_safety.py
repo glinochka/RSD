@@ -1148,3 +1148,33 @@ async def test_drop_alive_leaves_socket_when_another_task_holds_it():
         release.set()
         await task
         _live_handles.pop(key, None)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_connect_releases_session_lock(monkeypatch, tmp_path):
+    import asyncio
+
+    from app.services.custom import telegram_account_client as client_module
+
+    wrapper = client_module.TelegramAccountClient(str(tmp_path / "cancelled.session"))
+    started = asyncio.Event()
+
+    async def stalled_connect():
+        started.set()
+        await asyncio.Event().wait()
+
+    close_client = AsyncMock()
+    monkeypatch.setattr(wrapper, "_connect_with_api_fallbacks", stalled_connect)
+    monkeypatch.setattr(wrapper, "_close_client", close_client)
+    monkeypatch.setattr(client_module, "_acquire_session_file_lock", lambda _path: None)
+
+    task = asyncio.create_task(wrapper._connect_fresh())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    key = client_module._session_key(wrapper.session_path)
+    assert client_module._session_locks[key].locked() is False
+    assert wrapper._session_lock is None
+    close_client.assert_awaited_once()
