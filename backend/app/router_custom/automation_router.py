@@ -2589,9 +2589,11 @@ def _spamblock_check_detail(result: dict) -> str:
     if result.get("spamblocked") is False:
         if result.get("appealed") or result.get("source") == "spambot_appeal":
             return "Спамблок снят через @SpamBot."
-        return "Ограничений нет."
+        return "В новом ответе SpamBot нет ограничения ЛС и инвайтов."
+    if result.get("source") == "peer_flood":
+        return "Telegram отклонил запрос в SpamBot. Подтверждения спамблока нет."
     if status_value == "ok":
-        return "SpamBot не дал однозначный ответ."
+        return "Нет нового однозначного ответа SpamBot. Сохранённый статус не обновлён."
     if status_value == "session_busy":
         return "Сессия уже занята другой задачей. Подождите секунду и проверьте снова."
     if status_value == "proxy":

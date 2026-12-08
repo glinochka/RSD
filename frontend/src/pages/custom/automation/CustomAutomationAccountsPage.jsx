@@ -63,7 +63,7 @@ const KPI_CARDS = [
   { key: 'active', stat: 'active', label: 'Активные', tone: 'blue', icon: <Ico><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /></Ico> },
   { key: 'in_work', stat: 'in_work', label: 'В работе', tone: 'cyan', icon: <Ico><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></Ico> },
   { key: 'quarantine', stat: 'quarantine', label: 'На карантине', tone: 'violet', icon: <Ico d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /> },
-  { key: 'spamblock', stat: 'spamblocked', label: 'Спамблок', tone: 'rose', icon: <Ico><circle cx="12" cy="12" r="9" /><path d="M5 5l14 14" /></Ico> },
+  { key: 'spamblock', stat: 'spamblocked', label: 'Спамблок по данным системы', tone: 'rose', icon: <Ico><circle cx="12" cy="12" r="9" /><path d="M5 5l14 14" /></Ico> },
   { key: 'invalid', stat: 'invalid', label: 'Невалидные', tone: 'amber', icon: <Ico><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /><path d="M18 8l4 4M22 8l-4 4" /></Ico> },
   { key: 'frozen', stat: 'frozen', label: 'Замороженные', tone: 'sky', icon: <Ico><path d="M12 2v20M4.9 7.5l14.2 9M4.9 16.5l14.2-9" /></Ico> },
   { key: 'banned', stat: 'banned', label: 'Реактивация', tone: 'orange', icon: <Ico d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" /> },
@@ -197,7 +197,9 @@ const restrictionMeta = (account) => {
   if (account.is_channel_banned) {
     return { label: 'Бан в каналах', chip: 'bad' };
   }
-  return { label: 'Нет', chip: 'ok' };
+  return account.spamblock_checked_at
+    ? { label: 'Не зафиксировано', chip: 'mute' }
+    : { label: 'Нет данных проверки', chip: 'mute' };
 };
 
 const constraintMeta = (account) => {
@@ -570,7 +572,9 @@ const CustomAutomationAccountsPage = ({ pool = 'farm' }) => {
     setError(null);
     try {
       const result = await customService.checkAccountSpamblock(id, account.id);
-      const detail = result.detail || (result.spamblocked ? 'Ограничение ЛС/инвайтов активно' : 'Ограничений нет');
+      const detail = result.detail || (result.spamblocked === true
+        ? 'SpamBot сообщил об ограничении'
+        : result.spamblocked === false ? 'SpamBot не сообщил об ограничении ЛС и инвайтов' : 'Нет нового ответа SpamBot');
       setSpamblockMessage(detail);
       if (result.account) {
         setAccounts((prev) => prev.map((row) => (row.id === result.account.id ? { ...row, ...result.account } : row)));
@@ -1559,14 +1563,11 @@ const CustomAutomationAccountsPage = ({ pool = 'farm' }) => {
                 <div className="acc-spamblock-copy">
                   <strong>Спамблок (@SpamBot)</strong>
                   <span>
-                    Отправим /start в @SpamBot, прочитаем ответ и обновим статус аккаунта в ферме.
-                    {drawerAccount.is_spamblocked
-                      ? ' Сейчас ЛС и инвайты отключены — если лимит снят, аккаунт снова попадёт в задачи.'
-                      : ' Если лимит есть, пометим только ЛС/инвайты; чаты и комменты обычно остаются.'}
+                    Отправим /start в @SpamBot. Статус обновится после нового однозначного ответа.
                   </span>
                   {drawerAccount.spamblock_checked_at ? (
                     <small className="form-hint">
-                      Последняя проверка: {formatDateTime(drawerAccount.spamblock_checked_at)}
+                      Последняя сохранённая отметка: {formatDateTime(drawerAccount.spamblock_checked_at)}
                     </small>
                   ) : null}
                 </div>

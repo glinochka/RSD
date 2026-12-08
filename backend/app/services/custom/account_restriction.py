@@ -292,11 +292,11 @@ def expire_if_due(account: Any, *, now: datetime | None = None) -> bool:
     current = _naive(now) or _utc_now()
     if until > current:
         return False
-    clear_limited(account)
+    clear_limited(account, checked=False)
     return True
 
 
-def clear_limited(account: Any) -> None:
+def clear_limited(account: Any, *, checked: bool = True) -> None:
     account.is_spamblocked = False
     account.spamblocked_at = None
     kind = str(getattr(account, "restriction_kind", None) or "").strip().lower()
@@ -304,7 +304,8 @@ def clear_limited(account: Any) -> None:
         account.restriction_kind = None
         account.restriction_until = None
         account.restriction_detail = None
-    account.spamblock_checked_at = _utc_now()
+    if checked:
+        account.spamblock_checked_at = _utc_now()
     account.updated_at = _utc_now()
 
 
@@ -319,7 +320,6 @@ def apply_restriction_classification(account: Any, info: dict[str, Any] | None) 
         if getattr(account, "is_frozen", False):
             return
         clear_limited(account)
-        account.is_channel_banned = False
         return
     if kind == KIND_FROZEN:
         account.is_frozen = True

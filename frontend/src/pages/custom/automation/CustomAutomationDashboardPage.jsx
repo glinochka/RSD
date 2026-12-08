@@ -128,7 +128,7 @@ const CustomAutomationDashboardPage = () => {
             </div>
             <div className={`ubt-kpi ubt-kpi--soft${(health.spamblocked ?? 0) > 0 ? ' ubt-kpi--warn' : ''}`}>
               <strong>{health.spamblocked ?? 0}</strong>
-              <span>Спамблок</span>
+              <span>Спамблок по данным системы</span>
             </div>
             <div className={`ubt-kpi ubt-kpi--soft${(health.frozen ?? 0) > 0 ? ' ubt-kpi--warn' : ''}`}>
               <strong>{health.frozen ?? 0}</strong>

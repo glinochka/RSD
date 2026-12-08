@@ -310,17 +310,22 @@ class AccountHealthWorker:
         from .account_restriction import apply_limited_flag, apply_restriction_classification
 
         blocked = spam_state.get("spamblocked")
+        if blocked is not True and blocked is not False:
+            return
+        observed_at = spam_state.get("observed_at")
+        if spam_state.get("source") == "spambot_history":
+            if observed_at is None or any(
+                stamp is not None and observed_at <= stamp
+                for stamp in (social_account.spamblock_checked_at, social_account.spamblocked_at)
+            ):
+                return
         classification = spam_state.get("classification")
         if isinstance(classification, dict):
             apply_restriction_classification(social_account, classification)
-            return
-        if blocked is True:
-            apply_limited_flag(social_account, blocked=True)
-        elif blocked is False:
-            apply_limited_flag(social_account, blocked=False)
         else:
-            social_account.spamblock_checked_at = _utc_now()
-            social_account.updated_at = _utc_now()
+            apply_limited_flag(social_account, blocked=blocked)
+        if observed_at is not None:
+            social_account.spamblock_checked_at = observed_at
 
     async def check_account_spamblock(
         self,
@@ -364,11 +369,6 @@ class AccountHealthWorker:
         try:
             async with TelegramAccountClient.for_account(social_account) as client:
                 spam_state = await client.check_spamblock(force=True)
-                kind = str(((spam_state or {}).get("classification") or {}).get("kind") or "")
-                if spam_state and spam_state.get("spamblocked") is True and kind != "frozen" and not social_account.is_frozen:
-                    lifted = await client.appeal_temporary_spamblock()
-                    social_account.spamblock_appealed_at = _utc_now()
-                    spam_state = {**spam_state, **lifted}
         except Exception as exc:
             logger.warning("Manual spamblock check failed for account %s: %s", account_id, exc)
             error_kind = await update_account_after_telegram_error(session, social_account, exc)

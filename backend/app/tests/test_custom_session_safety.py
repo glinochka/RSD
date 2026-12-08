@@ -24,6 +24,40 @@ from app.services.telegram_userbot_auth import (
 )
 
 
+@pytest.mark.asyncio
+async def test_manual_spamblock_ignores_history_and_preserves_channel_restriction(monkeypatch):
+    from app.services.custom import telegram_account_client as client_module
+    from app.services.custom.account_health_worker import AccountHealthWorker
+    from app.alembic.models import SocialAccount
+
+    old = datetime(2026, 12, 1)
+    fresh = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    account = SocialAccount(is_spamblocked=True, is_frozen=False, is_channel_banned=True,
+                            spamblock_checked_at=old, restriction_kind="limited")
+    historic = SimpleNamespace(id=9, out=False, date=old, message="Good news, no limits are currently applied.")
+    own = SimpleNamespace(id=11, out=True, date=fresh, message=historic.message)
+    wrapper = client_module.TelegramAccountClient("not-opened.session")
+    wrapper.client = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(id=10)),
+        get_messages=AsyncMock(return_value=[own, historic]),
+    )
+    monkeypatch.setattr(client_module.asyncio, "sleep", AsyncMock())
+    result = await wrapper.check_spamblock(force=True)
+    assert result["spamblocked"] is None
+    AccountHealthWorker._apply_spam_state(account, result)
+    assert account.spamblock_checked_at == old
+    assert account.is_spamblocked is True
+
+    wrapper.client.get_messages.return_value = [
+        SimpleNamespace(id=12, out=False, date=fresh, message=historic.message), own, historic
+    ]
+    result = await wrapper.check_spamblock(force=True)
+    AccountHealthWorker._apply_spam_state(account, result)
+    assert account.is_spamblocked is False
+    assert account.is_channel_banned is True
+    assert account.spamblock_checked_at == fresh.replace(tzinfo=None)
+
+
 def test_dead_proxy_is_not_session_death():
     exc = type("ProxyConnectionError", (Exception,), {})(
         "Could not connect to proxy 88.218.186.149:63065 [Connect call failed]"

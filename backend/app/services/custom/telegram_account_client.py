@@ -28,6 +28,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from datetime import timezone
 from logging import getLogger
 from pathlib import Path
 from typing import Any, IO
@@ -974,64 +975,48 @@ class TelegramAccountClient:
         return name or (me.username or "").strip() or f"user_{me.id}"
 
     async def check_spamblock(self, *, force: bool = False) -> dict[str, Any]:
-        """Ask @SpamBot whether the account has a global DM spamblock.
-
-        Strategy (most human-like, least detectable):
-          1. Always try to read the existing SpamBot dialog history first.
-          2. If history exists → return result WITHOUT sending /start.
-          3. Only send /start when force=True (explicit admin request) or the
-             history is genuinely empty (first-ever check on a fresh account).
-
-        DO NOT call this with force=True on a schedule/heartbeat.  Automated
-        /start commands are a known detection signal for Telegram anti-bot.
-        The account_health_worker already gates /start behind a 35 % random
-        roll + 7-day minimum interval.
-        """
+        """Use a new reply for a manual check; otherwise read existing evidence."""
         from telethon.errors import PeerFloodError
+        from .account_restriction import classify_spambot_reply
 
-        async def _read_history() -> dict[str, Any] | None:
+        async def _read_history(*, after_id: int | None = None) -> dict[str, Any]:
             try:
                 messages = await self.client.get_messages(_SPAMBOT, limit=5)
             except Exception as exc:
                 logger.warning("SpamBot history failed: %s", exc)
-                return None
-            texts: list[str] = []
+                return {"spamblocked": None, "source": "error"}
             for message in messages or []:
-                text = str(getattr(message, "message", None) or getattr(message, "text", None) or "").strip()
-                if text:
-                    texts.append(text)
-            if not texts:
-                return None
-            from .account_restriction import classify_spambot_reply
+                if getattr(message, "out", False) or (after_id is not None and message.id <= after_id):
+                    continue
+                body = str(getattr(message, "message", None) or getattr(message, "text", None) or "").strip()
+                verdict = spambot_verdict_from_messages([body])
+                if verdict is None:
+                    continue
+                observed_at = message.date
+                if observed_at is not None and observed_at.tzinfo is not None:
+                    observed_at = observed_at.astimezone(timezone.utc).replace(tzinfo=None)
+                return {
+                    "spamblocked": verdict,
+                    "source": "spambot" if after_id is not None else "spambot_history",
+                    "observed_at": observed_at,
+                    "raw": body,
+                    "classification": classify_spambot_reply(body),
+                }
+            return {"spamblocked": None, "source": "spambot_no_verdict"}
 
-            classification = None
-            for text in texts:
-                classification = classify_spambot_reply(text)
-                if classification is not None:
-                    break
-            return {
-                "spamblocked": spambot_verdict_from_messages(texts),
-                "source": "spambot",
-                "raw": texts[0] if texts else "",
-                "classification": classification,
-            }
-
-        existing = await _read_history()
-        if existing is not None and not force:
-            return existing
-        if not force and existing is None:
-            return {"spamblocked": None, "source": "skipped"}
+        if not force:
+            return await _read_history()
         try:
             await asyncio.sleep(random.uniform(1.5, 6.0))
-            await self.client.send_message(_SPAMBOT, "/start")
+            sent = await self.client.send_message(_SPAMBOT, "/start")
         except PeerFloodError:
-            return {"spamblocked": True, "source": "peer_flood"}
+            return {"spamblocked": None, "source": "peer_flood"}
         except Exception as exc:
             logger.warning("SpamBot /start failed: %s", exc)
             return {"spamblocked": None, "source": "error"}
 
         await asyncio.sleep(_SPAMBOT_WAIT_SECONDS + random.uniform(0.5, 2.5))
-        return await _read_history() or {"spamblocked": None, "source": "error"}
+        return await _read_history(after_id=sent.id)
 
     async def appeal_temporary_spamblock(self) -> dict[str, Any]:
         """Click SpamBot's 'this is a mistake' on a temporary limit, then re-read."""
