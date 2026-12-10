@@ -520,6 +520,7 @@ async def process_chat_target(
     lab_mode: bool = False,
     run_config: dict[str, Any] | None = None,
     work_pool: Any = None,
+    unavailable_reader_sessions: set[int] | None = None,
 ) -> dict[str, Any]:
     if is_lab_chat(chat_target) and not (include_lab or lab_mode):
         return await _skip_chat(session, chat_target, "lab")
@@ -576,7 +577,8 @@ async def process_chat_target(
         return await _skip_chat(session, chat_target, "chat_daily_target_limit")
     # Per-actor randomized daily cap is checked inside the actor-selection loop.
     chat_sent_today = 0 if lab_mode else await _count_chat_comments_today(session, automation_id, chat_target.id)
-    tried: set[int] = set()
+    tried = set(unavailable_reader_sessions or ())
+    chat_id = chat_target.id
     account = None
     posts = []
     while True:
@@ -612,6 +614,7 @@ async def process_chat_target(
             tried.add(account.id)
             continue
         tried.add(account.id)
+        reader_id = account.id
         posts = []
         await session.commit()
         read_stage = "session"
@@ -666,9 +669,13 @@ async def process_chat_target(
                     return await _skip_chat(session, chat_target, "night")
             break
         except TimeoutError:
-            logger.warning("Reading channel %s timed out at %s", chat_target.id, read_stage)
+            logger.warning("Reading channel %s timed out at %s", chat_id, read_stage)
+            if read_stage == "session" and unavailable_reader_sessions is not None:
+                unavailable_reader_sessions.add(reader_id)
             await session.rollback()
-            await commit_chat_scan(session, chat_target)
+            fresh_chat = await session.get(ChatTarget, chat_id)
+            if fresh_chat is not None:
+                await commit_chat_scan(session, fresh_chat)
             return {"status": "error", "reason": "read_timeout"}
         except Exception as exc:
             logger.warning("Fetch posts for chat %s failed: %s", chat_target.id, exc)
@@ -1006,10 +1013,18 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
                 f"Отправил {flushed} отложенных комментариев по уже вступившим каналам",
             )
             total_sent += flushed
-        from .task_targets import load_work_pool
+        from .task_targets import has_chat_pool, load_work_pool
 
         scan_limit = _comment_scan_limit()
         work_pool = await load_work_pool(session, automation_id, cfg, task_key="neurocommenting")
+        explicit_chat_pool = has_chat_pool(cfg)
+        if explicit_chat_pool and not work_pool.active:
+            return {
+                "chats_processed": 0,
+                "comments_sent": total_sent,
+                "comments_deferred": 0,
+                "skips": {"empty_chat_pool": 1},
+            }
         chat_ids = work_pool.chat_ids if work_pool.active else set()
         chats = [
             chat
@@ -1022,7 +1037,7 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
             )
             if is_broadcast_channel(chat) or not chat.chat_type
         ]
-        if not chats:
+        if not chats and not (explicit_chat_pool or work_pool.active):
             chats = [
                 chat
                 for chat in await list_watchable_chats(
@@ -1041,9 +1056,14 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
             list(work_pool.assigned) or [chat.id for chat in chats],
         )
         await session.commit()
-        for chat_target in chats:
+        selected_chat_ids = [chat.id for chat in chats]
+        unavailable_reader_sessions: set[int] = set()
+        for chat_id in selected_chat_ids:
             if asyncio.get_running_loop().time() - started_at >= _PASS_SCAN_BUDGET_SECONDS:
                 break
+            chat_target = await session.get(ChatTarget, chat_id)
+            if chat_target is None:
+                continue
             try:
                 res = await process_chat_target(
                     session,
@@ -1052,6 +1072,7 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
                     max_comments_per_run=1,
                     run_config=cfg,
                     work_pool=work_pool,
+                    unavailable_reader_sessions=unavailable_reader_sessions,
                 )
                 if res.get("reason") == "provider_outage":
                     break
@@ -1068,13 +1089,14 @@ async def run_neurocommenting_pass(automation_id: int, run_config: dict[str, Any
             except ProviderOutage:
                 break
             except Exception as exc:
-                logger.exception("Neurocommenting failed for chat %s: %s", chat_target.id, exc)
-                from .job_service import chat_label, log_active
+                await session.rollback()
+                logger.exception("Neurocommenting failed for chat %s: %s", chat_id, exc)
+                from .job_service import log_active
 
                 await log_active(
                     automation_id,
                     "neurocommenting",
-                    f"Ошибка в {chat_label(chat_target)}: {exc}",
+                    f"Ошибка канала #{chat_id}: {exc}",
                     level="error",
                 )
 

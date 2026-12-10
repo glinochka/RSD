@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +31,7 @@ DONE = PendingChatActionStatus.DONE.value
 FAILED = PendingChatActionStatus.FAILED.value
 COMMENT_SEND_SECONDS = 50
 COMMENT_FLUSH_SECONDS = 200
+COMMENT_QUEUE_INSPECT_LIMIT = 80
 # One in-flight comment used to occupy the account: every later post was dropped
 # until that row finally sent. Keep a short queue; the 40–60 min action gap
 # still sends them one at a time.
@@ -96,41 +97,53 @@ _PENDING_FAIL_RU = {
     "join_request": "ждёт одобрения в чат комментариев",
     "chat_daily_limit": "на этот канал уже хватит комментариев сегодня",
     "chat_daily_target_limit": "на этот канал уже хватит комментариев сегодня",
+    "comment_expired": "истёк срок ожидания комментария",
 }
 
 
+async def _expire_queued_comments(session: AsyncSession, automation_id: int, now: datetime) -> None:
+    from .neurocommenting_service import POST_MAX_AGE
+
+    await session.execute(
+        update(PendingChatAction)
+        .where(
+            PendingChatAction.custom_automation_id == automation_id,
+            PendingChatAction.action_type == "neurocommenting",
+            PendingChatAction.status == PENDING,
+            PendingChatAction.created_at < now - POST_MAX_AGE,
+        )
+        .values(status=FAILED, last_error="comment_expired", next_attempt_at=None, updated_at=now)
+    )
+    await session.commit()
+
+
 async def _unstick_comment_queue(session: AsyncSession, automation_id: int) -> None:
-    """Retry comments that failed as not_ready or were parked until the next morning."""
+    """Retry recent generation misses without changing scheduled retry times."""
     from .chat_membership_service import reopen_false_comment_blackbox
+    from .neurocommenting_service import POST_MAX_AGE
 
     await reopen_false_comment_blackbox(session, automation_id)
     now = _utc_now()
-    cutoff = now - timedelta(hours=36)
-    parked_after = now + timedelta(hours=2)
+    cutoff = now - POST_MAX_AGE
     rows = (
         await session.execute(
             select(PendingChatAction).where(
                 PendingChatAction.custom_automation_id == automation_id,
                 PendingChatAction.action_type == "neurocommenting",
-                PendingChatAction.updated_at >= cutoff,
-                PendingChatAction.status.in_((PENDING, FAILED)),
+                PendingChatAction.created_at >= cutoff,
+                PendingChatAction.status == FAILED,
             )
         )
     ).scalars().all()
     changed = False
     for action in rows:
         err = str(action.last_error or "")
-        parked = action.next_attempt_at is not None and action.next_attempt_at > parked_after
         generation_miss = err in {"", "not_ready", "empty_comment"}
-        if action.status == FAILED and generation_miss:
+        if generation_miss:
             action.status = PENDING
             action.attempts = 0
             action.next_attempt_at = None
             action.last_error = None
-            action.updated_at = now
-            changed = True
-        elif action.status == PENDING and parked:
-            action.next_attempt_at = None
             action.updated_at = now
             changed = True
     if changed:
@@ -409,6 +422,11 @@ async def _pending_action_runnable(
     """Return (ready, lost, rest_until). Public channel comments do not need a JOINED row."""
     if membership is not None and membership.join_status == ChatJoinStatus.JOINED.value:
         return await _accounts_blocking_pending(session, action, membership)
+    if membership is not None and membership.join_status == ChatJoinStatus.BANNED.value:
+        action.status = FAILED
+        action.last_error = (membership.last_join_error or "chat_banned")[:500]
+        action.updated_at = _utc_now()
+        return False, True, None
     from .chat_scope import is_public_readable
 
     chat = await session.get(ChatTarget, action.chat_target_id)
@@ -429,9 +447,12 @@ async def process_due_pending_actions(
     action_types: Iterable[str] | None = None,
 ) -> int:
     wanted = [str(item) for item in (action_types or []) if item]
-    if not wanted or "neurocommenting" in wanted:
-        await _unstick_comment_queue(session, automation_id)
+    if limit <= 0:
+        return 0
     now = _utc_now()
+    if not wanted or "neurocommenting" in wanted:
+        await _expire_queued_comments(session, automation_id, now)
+        await _unstick_comment_queue(session, automation_id)
     filters = [
         PendingChatAction.custom_automation_id == automation_id,
         PendingChatAction.status == PENDING,
@@ -442,14 +463,15 @@ async def process_due_pending_actions(
     ]
     if wanted:
         filters.append(PendingChatAction.action_type.in_(wanted))
+    inspect_limit = max(limit, COMMENT_QUEUE_INSPECT_LIMIT) if wanted == ["neurocommenting"] else limit
     result = await session.execute(
-        select(PendingChatAction).where(*filters).order_by(PendingChatAction.id.asc()).limit(limit)
+        select(PendingChatAction).where(*filters).order_by(PendingChatAction.id.asc()).limit(inspect_limit)
     )
     done = 0
+    attempted = 0
     for action in result.scalars().all():
         membership = await get_membership(session, action.chat_target_id, action.social_account_id)
-        joined = membership if membership is not None and membership.join_status == ChatJoinStatus.JOINED.value else None
-        ready, lost, rest_until = await _pending_action_runnable(session, action, joined)
+        ready, lost, rest_until = await _pending_action_runnable(session, action, membership)
         if lost:
             await session.commit()
             continue
@@ -458,11 +480,17 @@ async def process_due_pending_actions(
             await session.commit()
             continue
         if not ready:
+            if action.action_type == "neurocommenting":
+                _defer_pending(action)
+                await session.commit()
             continue
+        attempted += 1
         try:
             if await _execute_pending(session, action):
                 done += 1
         except ProviderOutage:
+            break
+        if attempted >= limit:
             break
     return done
 
@@ -481,6 +509,16 @@ async def flush_due_comments(automation_id: int, *, limit: int = 8) -> int:
 
 
 async def _execute_pending(session: AsyncSession, action: PendingChatAction) -> bool:
+    if action.action_type == "neurocommenting":
+        from .neurocommenting_service import POST_MAX_AGE
+
+        if action.created_at < _utc_now() - POST_MAX_AGE:
+            action.status = FAILED
+            action.last_error = "comment_expired"
+            action.next_attempt_at = None
+            action.updated_at = _utc_now()
+            await session.commit()
+            return False
     action.attempts += 1
     action.updated_at = _utc_now()
     action_id = action.id
@@ -558,12 +596,24 @@ async def _run_action(session: AsyncSession, action: PendingChatAction) -> bool:
     if account is not None and action.action_type == "neurocommenting":
         from .daily_quota import account_blocked_for_task
         from .job_service import load_active_job_params
+        from .task_targets import as_int_list, has_chat_pool, load_work_pool
         from ...alembic.models import CustomAutomation
 
         cfg = await load_active_job_params(session, action.custom_automation_id, "neurocommenting")
         if cfg is None:
             automation = await session.get(CustomAutomation, action.custom_automation_id)
             cfg = ((automation.module_settings or {}).get("neurocommenting") or {}) if automation else {}
+        selected_accounts = as_int_list(cfg.get("account_ids"))
+        if selected_accounts and account.id not in selected_accounts:
+            action.status = FAILED
+            action.last_error = "account_outside_task"
+            return False
+        if has_chat_pool(cfg):
+            work_pool = await load_work_pool(session, action.custom_automation_id, cfg, task_key="neurocommenting")
+            if chat.id not in work_pool.chat_ids:
+                action.status = FAILED
+                action.last_error = "chat_outside_task"
+                return False
         if await account_blocked_for_task(
             session, action.custom_automation_id, account, "neurocommenting", cfg, default_max=15
         ):
@@ -594,15 +644,9 @@ async def _run_action(session: AsyncSession, action: PendingChatAction) -> bool:
             action.last_error = "account_missing"
             return False
         if getattr(account, "is_channel_banned", False) or getattr(account, "is_frozen", False):
-            from .chat_membership_service import get_reader_account
-
-            writer = await get_reader_account(session, chat, require_writable=True)
-            if not writer:
-                action.last_error = "account_cannot_write"
-                action.status = FAILED
-                return False
-            account = writer
-            action.social_account_id = writer.id
+            action.last_error = "account_cannot_write"
+            action.status = FAILED
+            return False
         from .job_service import load_active_job_params
         from .neurocommenting_service import _count_chat_comments_today, chat_comment_daily_limit
 

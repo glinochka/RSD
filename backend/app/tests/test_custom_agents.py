@@ -3205,6 +3205,42 @@ class TestShilling:
         assert result["reason"] == "comments_closed"
         generate.assert_not_called()
 
+    async def test_neurocommenting_does_not_retry_timed_out_reader_in_same_pass(
+        self, test_session: AsyncSession, custom_automation: CustomAutomation, tmp_path
+    ):
+        from app.services.custom import neurocommenting_service as comments
+
+        account = await self._add_account(
+            test_session, custom_automation, account_class=AccountClass.ONE_DAY.value,
+            username="reader_timeout", phone="+79990000048",
+        )
+        account.session_file_path = "reader.session"
+        (tmp_path / account.session_file_path).touch()
+        first = await self._add_chat(test_session, custom_automation, mode="monitoring", chat_type="channel")
+        second = await self._add_chat(test_session, custom_automation, mode="monitoring", chat_type="channel")
+        custom_automation.is_neurocommenting_enabled = True
+        await test_session.commit()
+        automation_id, reader_id, second_id = custom_automation.id, account.id, second.id
+        failed_sessions: set[int] = set()
+
+        async def reader(_session, _chat, *, exclude_account_ids):
+            return None if reader_id in exclude_account_ids else account
+
+        with (
+            patch.object(comments, "is_chat_watchable", new=AsyncMock(return_value=True)),
+            patch.object(comments, "get_reader_account", side_effect=reader),
+            patch.object(comments, "skip_account_for_module", return_value=False),
+            patch.object(comments, "_media_root", return_value=tmp_path),
+            patch.object(comments.TelegramAccountClient, "for_account", side_effect=TimeoutError) as connect,
+        ):
+            options = {"run_config": {"account_ids": [reader_id]}, "unavailable_reader_sessions": failed_sessions}
+            result = await comments.process_chat_target(test_session, automation_id, first, **options)
+            assert result["reason"] == "read_timeout"
+            reloaded = await test_session.get(ChatTarget, second_id)
+            result = await comments.process_chat_target(test_session, automation_id, reloaded, **options)
+            assert result["reason"] == "no_account"
+            connect.assert_called_once()
+
     async def test_post_shilling_skips_llm_when_comments_closed(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
     ):
@@ -3343,6 +3379,45 @@ class TestShilling:
         assert second.status == PendingChatActionStatus.PENDING.value
         assert second.attempts == 0
         assert second.last_error is None
+
+    async def test_comment_queue_skips_unready_head_and_expires_old_actions(
+        self, test_session: AsyncSession, custom_automation: CustomAutomation
+    ):
+        from app.alembic.models import PendingChatAction
+        from app.services.custom import pending_action_service as queue
+
+        account = await self._add_account(
+            test_session, custom_automation, account_class=AccountClass.ONE_DAY.value,
+            username="queued_reader", phone="+79990000047",
+        )
+        chat = await self._add_chat(test_session, custom_automation, mode="monitoring", chat_type="channel")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        actions = [
+            PendingChatAction(
+                custom_automation_id=custom_automation.id, chat_target_id=chat.id,
+                social_account_id=account.id, action_type="neurocommenting", target_id=f"{chat.id}:{i}",
+                status=queue.PENDING, created_at=now - timedelta(hours=7) if i == 1 else now,
+            )
+            for i in range(1, 5)
+        ]
+        old, blocked, ready, later = actions
+        test_session.add_all(actions)
+        await test_session.commit()
+
+        async def runnable(_session, action, _membership):
+            return action.id != blocked.id, False, None
+
+        with patch.object(queue, "_pending_action_runnable", side_effect=runnable), patch.object(
+            queue, "_execute_pending", new=AsyncMock(return_value=True),
+        ) as send:
+            assert await queue.process_due_pending_actions(
+                test_session, custom_automation.id, action_types=("neurocommenting",), limit=1,
+            ) == 1
+        send.assert_awaited_once_with(test_session, ready)
+        await test_session.refresh(old)
+        assert old.status == queue.FAILED and old.last_error == "comment_expired"
+        assert blocked.next_attempt_at > now and blocked.attempts == 0
+        assert later.attempts == 0
 
     async def test_settings_require_two_shilling_accounts(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
