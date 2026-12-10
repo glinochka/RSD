@@ -65,7 +65,7 @@ def upgrade() -> None:
             """
             UPDATE pool_accounts
             SET proxy_id = :socks_id,
-                proxy_set_ids = jsonb_build_array(:socks_id, :http_id),
+                proxy_set_ids = jsonb_build_array(CAST(:socks_id AS integer), CAST(:http_id AS integer)),
                 proxy_problem = false
             WHERE custom_automation_id = :automation_id
               AND removed_at IS NULL
