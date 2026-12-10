@@ -2,7 +2,7 @@ export const ACTIVITY_MODULE_TOGGLES = [
   { name: 'is_chat_monitoring_enabled', label: 'Перехват заявок' },
   { name: 'is_neurocommenting_enabled', label: 'Нейрокомментинг' },
   { name: 'is_shilling_enabled', label: 'Шиллинг' },
-  { name: 'is_digital_footprint_enabled', label: 'Искусственная активность в чатах' },
+  { name: 'is_digital_footprint_enabled', label: 'Нейрочаттинг' },
   { name: 'is_dmp_one_enabled', label: 'DMP.one' },
   { name: 'is_amocrm_enabled', label: 'AmoCRM' },
 ];
@@ -20,7 +20,7 @@ export const ACTION_LABELS = {
   chat_monitoring: 'Перехват заявок',
   neurocommenting: 'Нейрокомментинг',
   shilling: 'Шиллинг',
-  discussion: 'Искусственная активность',
+  discussion: 'Нейрочаттинг',
   dmp: 'Отписка в DMP',
   unsubscribe: 'Отписка',
   amocrm_transfer: 'Лид ушёл в Amo',
@@ -31,7 +31,7 @@ export const ACTIVITY_FEED_FILTERS = [
   { value: 'neurocommenting', label: 'Нейрокомментинг' },
   { value: 'chat_monitoring', label: 'Перехват заявок' },
   { value: 'shilling', label: 'Шиллинг' },
-  { value: 'discussion', label: 'Искусственная активность' },
+  { value: 'discussion', label: 'Нейрочаттинг' },
   { value: 'dmp', label: 'Отписка в DMP' },
 ];
 
@@ -43,6 +43,7 @@ export const ACTIVITY_FEED_SORT = [
 export const DASHBOARD_ACTIVITY_KEYS = [
   'chat_monitoring',
   'neurocommenting',
+  'discussion',
   'shilling',
   'unsubscribe',
   'amocrm_transfer',
@@ -52,6 +53,7 @@ export const DASHBOARD_ACTIVITY_GROUP = {
   dm: 'chat_monitoring',
   chat_monitoring: 'chat_monitoring',
   neurocommenting: 'neurocommenting',
+  discussion: 'discussion',
   shilling: 'shilling',
   shilling_chat: 'shilling',
   shilling_post: 'shilling',
@@ -63,7 +65,7 @@ export const PROMPT_TYPE_LABELS = {
   chat_monitoring_trigger: 'Перехват заявок: триггер',
   chat_monitoring_response: 'Перехват заявок: ответ',
   neurocommenting: 'Нейрокомментинг',
-  discussion_reply: 'Искусственная активность в чатах',
+  discussion_reply: 'Нейрочаттинг',
   dmp_outreach: 'DMP: первое сообщение',
   lead_qualification: 'Квалификация лида',
   chat_relevance: 'Релевантность чата',

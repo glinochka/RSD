@@ -99,7 +99,7 @@ async def validate_settings(
     if automation.is_neurocommenting_enabled and not can_enable["neurocommenting"]:
         warnings.append("Нейрокомментинг включён, но нет живых аккаунтов.")
     if automation.is_digital_footprint_enabled and not can_enable["discussion"]:
-        warnings.append("Искусственная активность в чатах включена, но нет живых аккаунтов.")
+        warnings.append("Нейрочаттинг включён. Нет доступных аккаунтов.")
     if automation.is_dmp_one_enabled and not can_enable["dmp_one"]:
         warnings.append("DMP.one включён, но нет живых аккаунтов для исходящих ЛС.")
     if automation.is_shilling_enabled and not can_enable["shilling"]:

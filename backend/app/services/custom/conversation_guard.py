@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Iterable
 
 _URL_RE = re.compile(
@@ -16,6 +17,20 @@ _ASK_LINK_RE = re.compile(
 )
 _PRODUCT_RE = re.compile(r"seo[-\s]?jarvis|seojarvis|джарвис|jarvis10", re.IGNORECASE)
 _NAME_RE = re.compile(r"[^\w\s]+", re.UNICODE)
+_DRUG_TOPIC_RE = re.compile(
+    r"\b(?:наркотик\w*|мефедрон\w*|кокаин\w*|героин\w*|амфетамин\w*|"
+    r"метамфетамин\w*|марихуан\w*|гашиш\w*|криптозаклад\w*|"
+    r"закладк\w*\s+(?:с\s+)?(?:весом|доз\w*)|cocaine|heroin|methamphetamine|fentanyl)\b"
+)
+_DRUG_SAMPLE_RE = re.compile(r"\bпроб(?:а|ы|у|ник\w*)\s+(?:от\s+)?\d+(?:[.,]\d+)?\s*(?:гр(?:амм\w*)?|[гg])\b")
+_CONTACT_OFFER_RE = re.compile(r"\b(?:пиши(?:те)?|лс|личк\w*|в\s+личны\w*|забирай\w*|прода[мю]|в\s+наличии)\b")
+
+
+def discussion_drug_topic(text: str | None) -> bool:
+    """Skip drug topics and suspicious sample offers in automated chat replies."""
+    blob = unicodedata.normalize("NFKC", text or "").casefold()
+    blob = "".join(char for char in blob if unicodedata.category(char) != "Cf")
+    return bool(_DRUG_TOPIC_RE.search(blob) or (_DRUG_SAMPLE_RE.search(blob) and _CONTACT_OFFER_RE.search(blob)))
 
 
 def normalize_person_name(value: str | None) -> str:

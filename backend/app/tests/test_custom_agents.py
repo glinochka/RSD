@@ -222,12 +222,12 @@ class TestDashboardActivity:
         assert last_24h == {
             "chat_monitoring": 5,
             "neurocommenting": 2,
+            "discussion": 3,
             "shilling": 3,
             "unsubscribe": 1,
             "amocrm_transfer": 1,
         }
         assert "profile_update" not in last_24h
-        assert "discussion" not in last_24h
 
 
 class TestActivityFeed:

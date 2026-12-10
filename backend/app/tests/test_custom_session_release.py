@@ -7,7 +7,7 @@ import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import text
@@ -52,6 +52,23 @@ from app.services.custom.rotation_service import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_discussion_rejects_suspicious_offer_before_paid_generation():
+    with patch("app.services.custom.discussion_service._load_prompt", new_callable=AsyncMock) as load_prompt:
+        assert await _generate_reply(
+            None, 2, message_text="Есть проба от 3г пиши", chat_title="Сообщество"
+        ) == ""
+    load_prompt.assert_not_awaited()
+
+
+async def test_discussion_filter_distinguishes_drug_offer_from_benign_sample():
+    from app.services.custom.conversation_guard import discussion_drug_topic
+
+    assert discussion_drug_topic("Есть проба от ３ г, пиши в лс")
+    assert discussion_drug_topic("Подскажите, где купить мефедрон")
+    assert not discussion_drug_topic("Как проверить пробу золота?")
+    assert not discussion_drug_topic("Проба грунта 3 г отправлена на анализ")
 
 
 def _engine(path, *, size: int):

@@ -718,6 +718,7 @@ async def _run_action(session: AsyncSession, action: PendingChatAction) -> bool:
     if action.action_type == "discussion":
         # Previously a silent no-op.  Now we actually send the queued reply.
         from pathlib import Path
+        from .conversation_guard import discussion_drug_topic
         from .discussion_service import _generate_reply, _send_reply
         from .telegram_account_client import TelegramAccountClient
         from .telegram_invite import chat_entity_key
@@ -734,6 +735,10 @@ async def _run_action(session: AsyncSession, action: PendingChatAction) -> bool:
         message_id = int(payload.get("message_id") or 0)
         message_text = str(payload.get("message_text") or "")
         chat_title = str(payload.get("chat_title") or "")
+        if not message_text.strip() or discussion_drug_topic(message_text):
+            action.status = FAILED
+            action.last_error = "discussion_content_filtered"
+            return False
         if not message_id:
             logger.warning("Discussion pending action %s missing message_id", action.id)
             return False

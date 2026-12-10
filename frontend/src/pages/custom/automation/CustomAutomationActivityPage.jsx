@@ -27,7 +27,8 @@ function formatDate(value) {
   if (!value) {
     return '';
   }
-  return new Date(value).toLocaleString('ru-RU');
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`;
+  return new Date(timestamp).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' });
 }
 
 function chatTitle(item) {
