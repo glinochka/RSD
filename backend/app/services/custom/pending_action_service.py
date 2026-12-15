@@ -117,6 +117,23 @@ async def _expire_queued_comments(session: AsyncSession, automation_id: int, now
     await session.commit()
 
 
+async def _expire_queued_post_shilling(session: AsyncSession, automation_id: int, now: datetime) -> None:
+    """Do not revive a post interaction after its post is no longer fresh."""
+    from .neurocommenting_service import POST_MAX_AGE
+
+    await session.execute(
+        update(PendingChatAction)
+        .where(
+            PendingChatAction.custom_automation_id == automation_id,
+            PendingChatAction.action_type == "shilling_post",
+            PendingChatAction.status == PENDING,
+            PendingChatAction.created_at < now - POST_MAX_AGE,
+        )
+        .values(status=FAILED, last_error="post_expired", next_attempt_at=None, updated_at=now)
+    )
+    await session.commit()
+
+
 async def _unstick_comment_queue(session: AsyncSession, automation_id: int) -> None:
     """Retry recent generation misses without changing scheduled retry times."""
     from .chat_membership_service import reopen_false_comment_blackbox
@@ -453,6 +470,8 @@ async def process_due_pending_actions(
     if not wanted or "neurocommenting" in wanted:
         await _expire_queued_comments(session, automation_id, now)
         await _unstick_comment_queue(session, automation_id)
+    if not wanted or "shilling_post" in wanted:
+        await _expire_queued_post_shilling(session, automation_id, now)
     filters = [
         PendingChatAction.custom_automation_id == automation_id,
         PendingChatAction.status == PENDING,
@@ -509,12 +528,12 @@ async def flush_due_comments(automation_id: int, *, limit: int = 8) -> int:
 
 
 async def _execute_pending(session: AsyncSession, action: PendingChatAction) -> bool:
-    if action.action_type == "neurocommenting":
+    if action.action_type in {"neurocommenting", "shilling_post"}:
         from .neurocommenting_service import POST_MAX_AGE
 
         if action.created_at < _utc_now() - POST_MAX_AGE:
             action.status = FAILED
-            action.last_error = "comment_expired"
+            action.last_error = "comment_expired" if action.action_type == "neurocommenting" else "post_expired"
             action.next_attempt_at = None
             action.updated_at = _utc_now()
             await session.commit()

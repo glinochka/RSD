@@ -3419,6 +3419,42 @@ class TestShilling:
         assert blocked.next_attempt_at > now and blocked.attempts == 0
         assert later.attempts == 0
 
+    async def test_old_post_shilling_action_expires_before_flush(
+        self, test_session: AsyncSession, custom_automation: CustomAutomation
+    ):
+        from app.alembic.models import PendingChatAction
+        from app.services.custom import pending_action_service as queue
+
+        account = await self._add_account(
+            test_session, custom_automation, account_class=AccountClass.SHILLING.value,
+            username="post_shill_reader", phone="+79990000048",
+        )
+        chat = await self._add_chat(test_session, custom_automation, mode="shilling", chat_type="channel")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        old = PendingChatAction(
+            custom_automation_id=custom_automation.id, chat_target_id=chat.id,
+            social_account_id=account.id, action_type="shilling_post", target_id=f"{chat.id}:1",
+            status=queue.PENDING, created_at=now - timedelta(hours=7),
+        )
+        recent = PendingChatAction(
+            custom_automation_id=custom_automation.id, chat_target_id=chat.id,
+            social_account_id=account.id, action_type="shilling_post", target_id=f"{chat.id}:2",
+            status=queue.PENDING, created_at=now,
+        )
+        test_session.add_all([old, recent])
+        await test_session.commit()
+
+        with patch.object(queue, "_pending_action_runnable", new=AsyncMock(return_value=(True, False, None))), patch.object(
+            queue, "_execute_pending", new=AsyncMock(return_value=True),
+        ) as send:
+            assert await queue.process_due_pending_actions(
+                test_session, custom_automation.id, action_types=("shilling_post",), limit=1,
+            ) == 1
+        send.assert_awaited_once_with(test_session, recent)
+        await test_session.refresh(old)
+        assert old.status == queue.FAILED and old.last_error == "post_expired"
+        assert old.next_attempt_at is None
+
     async def test_settings_require_two_shilling_accounts(
         self, test_session: AsyncSession, custom_automation: CustomAutomation
     ):
