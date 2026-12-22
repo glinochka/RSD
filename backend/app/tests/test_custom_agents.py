@@ -9373,6 +9373,48 @@ class TestProductionFieldLogic:
         await test_session.commit()
         assert await _lead_exists_for_peer(test_session, custom_automation.id, account.id, 12345, None) is True
 
+    async def test_inbound_dm_backs_off_only_after_connection_error(
+        self, test_session: AsyncSession, custom_automation: CustomAutomation, test_engine, monkeypatch
+    ):
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        from app.alembic import database
+        from app.services.custom import inbound_dm_service as inbound
+
+        offline = await self._add_account(
+            test_session, custom_automation, account_class=AccountClass.SHILLING.value,
+            username="dm_offline", phone="+79991110012",
+        )
+        other = await self._add_account(
+            test_session, custom_automation, account_class=AccountClass.SHILLING.value,
+            username="dm_other", phone="+79991110013",
+        )
+        monkeypatch.setattr(database, "async_session_maker", async_sessionmaker(test_engine, expire_on_commit=False))
+        monkeypatch.setattr(inbound, "list_alive_session_accounts", AsyncMock(return_value=[offline, other]))
+        monkeypatch.setattr(inbound, "farm_overlap_active_hours", lambda: True)
+        monkeypatch.setattr(inbound, "account_may_reply_dm", lambda _account: True)
+        monkeypatch.setattr(inbound, "account_humanization_should_idle", lambda _account: False)
+
+        attempts = []
+
+        def connect(account):
+            attempts.append(account.id)
+            if account.id == offline.id:
+                raise ConnectionError("Connection to Telegram failed 2 time(s)")
+            raise ValueError("unrelated failure")
+
+        monkeypatch.setattr(inbound.TelegramAccountClient, "for_account", connect)
+        await inbound.run_inbound_dm_pass(custom_automation.id)
+        result = await inbound.run_inbound_dm_pass(custom_automation.id)
+        assert result["connection_backoff"] == 1
+        assert attempts == [offline.id, other.id, other.id]
+
+        after_delay = inbound._utc_now() + timedelta(minutes=11)
+        monkeypatch.setattr(inbound, "_utc_now", lambda: after_delay)
+        result = await inbound.run_inbound_dm_pass(custom_automation.id)
+        assert result["connection_backoff"] == 0
+        assert attempts[-2:] == [offline.id, other.id]
+
     async def test_human_dm_delay_and_typing_bounds(self):
         from datetime import datetime, timedelta
         from types import SimpleNamespace

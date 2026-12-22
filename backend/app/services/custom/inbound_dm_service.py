@@ -26,7 +26,7 @@ from .human_dm import is_ready_to_reply
 from .prompt_service import render_prompt
 from .rotation_service import list_alive_session_accounts
 from .telegram_account_client import TelegramAccountClient
-from .telegram_error_handler import execute_with_telegram_retry, log_action_error
+from .telegram_error_handler import execute_with_telegram_retry, log_action_error, looks_like_proxy_dead
 from ...alembic.models import AutomationActionLog, CustomAutomation, CustomLead, CustomPrompt, PoolAccount, PromptType, SocialAccount
 from ...services.ai_authoring import ai_client
 
@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 INBOUND_DM_ACTION = "inbound_dm"
 MAX_REPLIES_PER_HOUR = 10
+CONNECTION_RETRY_DELAY = timedelta(minutes=10)
 TELEGRAM_SERVICE_USER_IDS = {777000, 42777, 333000}
 TELEGRAM_SERVICE_USERNAMES = {"telegram", "telegramnotifications"}
 
@@ -61,6 +62,21 @@ DEFAULT_INBOUND_DM_PROMPT = """Тебе написали в личку. Ты ж�
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+async def _accounts_waiting_to_reconnect(session: AsyncSession, automation_id: int) -> set[int]:
+    # Keep the delay across backend restarts using the failure already saved in the action log.
+    account_ids = await session.scalars(
+        select(AutomationActionLog.social_account_id).distinct().where(
+            AutomationActionLog.custom_automation_id == automation_id,
+            AutomationActionLog.action_type == INBOUND_DM_ACTION,
+            AutomationActionLog.target_type == "account",
+            AutomationActionLog.result == "error",
+            AutomationActionLog.created_at > _utc_now() - CONNECTION_RETRY_DELAY,
+            AutomationActionLog.payload["error_kind"].as_string() == "connection",
+        )
+    )
+    return set(account_ids)
 
 
 def is_official_telegram_peer(entity: Any) -> bool:
@@ -328,7 +344,6 @@ async def _process_account(
                 return await _run_with_client(client)
         except Exception as exc:
             from .proxy_service import recover_dead_proxy
-            from .telegram_error_handler import looks_like_proxy_dead
 
             if not looks_like_proxy_dead(exc):
                 raise
@@ -346,6 +361,11 @@ async def _process_account(
             logger.info("Inbound DM skipped for account %s: %s", account.id, exc)
             await session.rollback()
             return {"status": "skipped", "reason": "session_unavailable"}
+        connection_failed = (
+            isinstance(exc, ConnectionError)
+            or looks_like_proxy_dead(exc)
+            or text.startswith("connection to telegram failed")
+        )
         logger.warning("Inbound DM pass failed for account %s: %s", account.id, exc)
         await log_action_error(
             session,
@@ -354,7 +374,7 @@ async def _process_account(
             target_id=f"account:{account.id}",
             target_type="account",
             error_message=str(exc)[:2000],
-            payload={},
+            payload={"error_kind": "connection"} if connection_failed else {},
             automation_id=automation.id,
         )
         await session.commit()
@@ -372,10 +392,15 @@ async def run_inbound_dm_pass(automation_id: int) -> dict[str, Any]:
             return {"status": "skipped", "reason": "night"}
         accounts = await list_alive_session_accounts(session, automation_id)
         pool_peer_keys = await _load_pool_peer_keys(session, automation_id)
+        waiting = await _accounts_waiting_to_reconnect(session, automation_id)
         total_handled = 0
+        deferred = 0
         for account in accounts:
+            if account.id in waiting:
+                deferred += 1
+                continue
             outcome = await _process_account(
                 session, automation, account, pool_peer_keys=pool_peer_keys
             )
             total_handled += int(outcome.get("handled") or 0)
-        return {"status": "ok", "handled": total_handled, "accounts": len(accounts)}
+        return {"status": "ok", "handled": total_handled, "accounts": len(accounts), "connection_backoff": deferred}
